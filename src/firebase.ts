@@ -1,0 +1,150 @@
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider, User } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const FIREBASE_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data`;
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export const BOOTSTRAPPED_ADMIN_EMAIL = 'thebackendlegend@gmail.com';
+export const AUTHORIZED_ADMIN_EMAILS = [
+  'thebackendlegend@gmail.com',
+  'mohitkumarktr128@gmail.com',
+] as const;
+
+export interface AuthUser {
+  uid: string;
+  email: string | null;
+  emailVerified: boolean;
+}
+
+export function mapFirebaseUser(user: User | null): AuthUser | null {
+  if (!user) return null;
+  return {
+    uid: user.uid,
+    email: user.email ?? null,
+    emailVerified: Boolean(user.emailVerified),
+  };
+}
+
+export function isAuthorizedAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return (AUTHORIZED_ADMIN_EMAILS as readonly string[]).includes(normalized);
+}
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function buildFirestoreErrorInfo(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  return {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid ?? null,
+      email: auth.currentUser?.email ?? null,
+      emailVerified: auth.currentUser?.emailVerified ?? null,
+      isAnonymous: auth.currentUser?.isAnonymous ?? null,
+      tenantId: auth.currentUser?.tenantId ?? null,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) ?? [],
+    },
+    operationType,
+    path,
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+function extractRawErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+      if (typeof parsed.error === 'string' && parsed.error) {
+        return parsed.error;
+      }
+    } catch {
+      // Fall through to raw message
+    }
+  }
+  return raw;
+}
+
+export function formatUserFriendlyFirestoreError(error: unknown): string {
+  const message = extractRawErrorMessage(error);
+  const lower = message.toLowerCase();
+
+  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
+    return `Database daily quota exceeded. Usage resets at midnight Pacific. View details at ${FIRESTORE_UPGRADE_URL}`;
+  }
+  if (lower.includes('the client is offline') || lower.includes('unavailable')) {
+    return 'Unable to reach the archive database right now. Please check your internet connection and try again.';
+  }
+  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
+    return 'Permission denied by archive security rules. Sign in with an authorized curator account or verify your input.';
+  }
+  if (lower.includes('api-key-not-valid')) {
+    return 'Firebase configuration could not be validated. Refresh the page or inspect firebase-applet-config.json.';
+  }
+  return message || 'A database error occurred while accessing the archive.';
+}
+
+export async function testConnection(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+      return {
+        ok: false,
+        error: 'The archive database is currently offline or unreachable.',
+      };
+    }
+    return { ok: true };
+  }
+}

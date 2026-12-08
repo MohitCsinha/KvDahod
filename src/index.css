@@ -1,0 +1,74 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-serif: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #0B0B0B;
+  --color-darkroom: #121212;
+  --color-charcoal: #1A1A1A;
+  --color-ivory: #F5F2EB;
+  --color-stone-muted: #9E988E;
+  --color-amber-archival: #C89F46;
+}
+
+:root {
+  --bg-canvas: #F8F5EE;
+  --bg-surface: #EFEAE0;
+  --bg-elevated: #FFFFFF;
+  --text-primary: #141210;
+  --text-secondary: #5C564E;
+  --border-hairline: rgba(20, 18, 16, 0.12);
+  --accent-gold: #9A6E1C;
+  --btn-primary-bg: #141210;
+  --btn-primary-text: #F8F5EE;
+}
+
+.dark {
+  --bg-canvas: #0B0B0B;
+  --bg-surface: #121212;
+  --bg-elevated: #1A1A1A;
+  --text-primary: #F5F2EB;
+  --text-secondary: #9E988E;
+  --border-hairline: rgba(255, 255, 255, 0.10);
+  --accent-gold: #C89F46;
+  --btn-primary-bg: #F5F2EB;
+  --btn-primary-text: #0B0B0B;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    scroll-behavior: auto;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    letter-spacing: 0.01em;
+    line-height: 1.6;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

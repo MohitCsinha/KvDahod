@@ -1,0 +1,567 @@
+{
+  "entities": {
+    "Category": {
+      "title": "Category",
+      "description": "An archival photography category created and managed by archive administrators.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the archival category.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe lowercase identifier slug.",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "description": {
+          "type": "string",
+          "description": "Brief curatorial summary of the category.",
+          "maxLength": 300
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the administrator who created the category.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the category was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the category was last modified."
+        }
+      },
+      "required": ["name", "slug", "description", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Album": {
+      "title": "Album",
+      "description": "A school event album containing curated archival photographs.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Event album title.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe lowercase album slug.",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "categoryId": {
+          "type": "string",
+          "description": "Reference ID to the parent Category document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "eventDate": {
+          "type": "string",
+          "description": "Human-readable date of the school event.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "location": {
+          "type": "string",
+          "description": "Campus venue or location of the event.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "description": {
+          "type": "string",
+          "description": "Event overview displayed on the Albums page.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "curatorialNote": {
+          "type": "string",
+          "description": "Archival notes about the photographic documentation.",
+          "maxLength": 1000
+        },
+        "coverPhotoId": {
+          "type": "string",
+          "description": "Optional ID of the designated cover photograph.",
+          "maxLength": 128
+        },
+        "isPrivate": {
+          "type": "boolean",
+          "description": "When true, only authorized curators/admins may access this album and its photographs."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the administrator who created the album.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the album was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the album was last updated."
+        }
+      },
+      "required": [
+        "title",
+        "slug",
+        "categoryId",
+        "eventDate",
+        "location",
+        "description",
+        "curatorialNote",
+        "coverPhotoId",
+        "isPrivate",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Photograph": {
+      "title": "Photograph",
+      "description": "An archival photograph stored in the KV DAHOD archive.",
+      "type": "object",
+      "properties": {
+        "accessionNo": {
+          "type": "string",
+          "description": "Unique archival plate identifier (e.g. KVD-26-001).",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "title": {
+          "type": "string",
+          "description": "Title of the photograph or video, always matching its assigned Category name.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "caption": {
+          "type": "string",
+          "description": "Contextual archival caption.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "albumId": {
+          "type": "string",
+          "description": "Reference ID of the parent Album document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "categoryId": {
+          "type": "string",
+          "description": "Reference ID of the parent Category document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "albumIsPrivate": {
+          "type": "boolean",
+          "description": "Mirrors parent album privacy to strictly guard list queries."
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "HTTPS URL, compressed archival data URI, or server-hosted /media/videos/* URL.",
+          "minLength": 1,
+          "maxLength": 450000
+        },
+        "mediaType": {
+          "type": "string",
+          "description": "Optional media classification ('image' or 'video'). Defaults to 'image'.",
+          "enum": ["image", "video"]
+        },
+        "aspectRatio": {
+          "type": "string",
+          "description": "Aspect ratio used for editorial gallery framing.",
+          "enum": ["16:9", "4:3", "3:4"]
+        },
+        "capturedDate": {
+          "type": "string",
+          "description": "Date the frame was captured.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "photographer": {
+          "type": "string",
+          "description": "Photographer credit.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "cameraSpecs": {
+          "type": "string",
+          "description": "Optical and exposure notes.",
+          "maxLength": 140
+        },
+        "isApproved": {
+          "type": "boolean",
+          "description": "True only when curator-approved for archive display."
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "True only when actively published to public pages."
+        },
+        "downloadPermitted": {
+          "type": "boolean",
+          "description": "Per-photo download permission flag."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the administrator who uploaded/created the record.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the photograph record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the photograph record was last updated."
+        }
+      },
+      "required": [
+        "accessionNo",
+        "title",
+        "caption",
+        "albumId",
+        "categoryId",
+        "albumIsPrivate",
+        "imageUrl",
+        "aspectRatio",
+        "capturedDate",
+        "photographer",
+        "cameraSpecs",
+        "isApproved",
+        "isPublished",
+        "downloadPermitted",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CorrectionRequest": {
+      "title": "CorrectionRequest",
+      "description": "A public request for photograph removal, caption correction, or download permission.",
+      "type": "object",
+      "properties": {
+        "referenceCode": {
+          "type": "string",
+          "description": "Human-readable tracking reference code.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "photoId": {
+          "type": "string",
+          "description": "Optional referenced photograph document ID.",
+          "maxLength": 128
+        },
+        "accessionNo": {
+          "type": "string",
+          "description": "Optional referenced photograph accession number.",
+          "maxLength": 40
+        },
+        "photoTitle": {
+          "type": "string",
+          "description": "Optional referenced photograph title.",
+          "maxLength": 160
+        },
+        "requesterName": {
+          "type": "string",
+          "description": "Full name of the requester.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "requesterRole": {
+          "type": "string",
+          "description": "School affiliation of the requester.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "contactEmail": {
+          "type": "string",
+          "description": "Contact email for follow-up (PII, admin-read only).",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "requestType": {
+          "type": "string",
+          "description": "Type of archival desk request.",
+          "enum": ["removal", "correction", "download_permission", "general"]
+        },
+        "details": {
+          "type": "string",
+          "description": "Detailed explanation of the request.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "description": "Current curator review status.",
+          "enum": ["open", "resolved"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when submitted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "referenceCode",
+        "photoId",
+        "accessionNo",
+        "photoTitle",
+        "requesterName",
+        "requesterRole",
+        "contactEmail",
+        "requestType",
+        "details",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminCurator": {
+      "title": "AdminCurator",
+      "description": "Authorized curator/administrator account granted archive management permissions.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Verified email address of the curator.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the curator.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "grantedBy": {
+          "type": "string",
+          "description": "UID of the administrator who added this curator.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when curator access was granted."
+        }
+      },
+      "required": ["email", "name", "grantedBy", "createdAt"]
+    },
+    "AuthorizedViewer": {
+      "title": "AuthorizedViewer",
+      "description": "Viewer account explicitly authorized by an administrator to share and download archive media.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Normalized lowercase Google email address of the authorized viewer.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the authorized viewer.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "description": "Affiliation or role of the viewer (e.g., Student, Alumni, Staff).",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "When true, the viewer is actively authorized to share and download permitted archive media."
+        },
+        "grantedBy": {
+          "type": "string",
+          "description": "UID of the administrator who authorized this viewer.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when viewer authorization was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when viewer authorization was last updated."
+        }
+      },
+      "required": ["email", "name", "role", "isActive", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "CoverPageSettings": {
+      "title": "CoverPageSettings",
+      "description": "Administrator-managed homepage cover background media and hero copy.",
+      "type": "object",
+      "properties": {
+        "eyebrow": {
+          "type": "string",
+          "description": "Small uppercase kicker displayed above the cover headline.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "headline": {
+          "type": "string",
+          "description": "Primary hero title displayed on the homepage cover.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "description": "Lead descriptive text displayed below the cover headline.",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "primaryCtaLabel": {
+          "type": "string",
+          "description": "Label for the primary cover action button.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "secondaryCtaLabel": {
+          "type": "string",
+          "description": "Label for the secondary cover action button.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "mediaType": {
+          "type": "string",
+          "description": "Cover background media type.",
+          "enum": ["video", "image"]
+        },
+        "mediaUrl": {
+          "type": "string",
+          "description": "HTTPS URL, archival data URI, or static video path for the cover background.",
+          "minLength": 1,
+          "maxLength": 450000
+        },
+        "videoMode": {
+          "type": "string",
+          "description": "Playback mode when cover mediaType is video.",
+          "enum": ["scroll", "loop"]
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID of the administrator who last updated the cover page.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cover page was last updated."
+        }
+      },
+      "required": [
+        "eyebrow",
+        "headline",
+        "description",
+        "primaryCtaLabel",
+        "secondaryCtaLabel",
+        "mediaType",
+        "mediaUrl",
+        "videoMode",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "AdminLockSettings": {
+      "title": "AdminLockSettings",
+      "description": "PBKDF2-SHA256 hashed second-factor admin portal passcode stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "salt": {
+          "type": "string",
+          "description": "Hex-encoded random 16-byte cryptographic salt.",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "hash": {
+          "type": "string",
+          "description": "Hex-encoded PBKDF2-SHA256 derived passcode digest.",
+          "minLength": 32,
+          "maxLength": 128
+        },
+        "algorithm": {
+          "type": "string",
+          "description": "Key derivation algorithm identifier.",
+          "enum": ["pbkdf2-sha256"]
+        },
+        "iterations": {
+          "type": "number",
+          "description": "PBKDF2 iteration count."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID of the administrator who set or rotated the passcode.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the passcode lock was updated."
+        }
+      },
+      "required": ["salt", "hash", "algorithm", "iterations", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Publicly readable archival photography categories; writable strictly by verified administrators."
+    },
+    "/albums/{albumId}": {
+      "schema": { "$ref": "#/entities/Album" },
+      "description": "School event albums. Publicly readable only when isPrivate is false; private albums and all writes restricted to verified administrators."
+    },
+    "/photographs/{photoId}": {
+      "schema": { "$ref": "#/entities/Photograph" },
+      "description": "Archival photographs and videos. Publicly readable only when isApproved is true, isPublished is true, and albumIsPrivate is false; all mutations and unpublished reads restricted to verified administrators."
+    },
+    "/requests/{requestId}": {
+      "schema": { "$ref": "#/entities/CorrectionRequest" },
+      "description": "Publicly submittable correction/removal requests containing PII; reading, updating, and deleting strictly restricted to verified administrators."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminCurator" },
+      "description": "Curator RBAC registry keyed by Firebase Auth UID."
+    },
+    "/authorized_viewers/{viewerId}": {
+      "schema": { "$ref": "#/entities/AuthorizedViewer" },
+      "description": "Registry of viewers authorized by administrators to share and download permitted archive media; PII-isolated so verified users may only read their own record."
+    },
+    "/site_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CoverPageSettings" },
+      "description": "Publicly readable homepage cover configuration (ID 'cover') and admin-only second-layer passcode lock (ID 'admin_lock'); all writes restricted strictly to verified administrators."
+    }
+  }
+}

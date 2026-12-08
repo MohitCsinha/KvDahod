@@ -1,0 +1,8 @@
+{
+  "name": "KV DAHOD — BEYOND THE POSTS",
+  "description": "Digital photography archive for Kendriya Vidyalaya Dahod preserving unposted campus memories, school event albums, and privacy-respecting archival plates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

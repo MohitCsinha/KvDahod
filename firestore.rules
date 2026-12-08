@@ -1,0 +1,460 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Hardened Primitives
+    // ---------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'thebackendlegend@gmail.com' ||
+        request.auth.token.email == 'mohitkumarktr128@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ---------------------------------------------------------
+    // Entity Validation Blueprints
+    // ---------------------------------------------------------
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'slug', 'description', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'description', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 100 && data.slug.matches('^[a-z0-9-]+$')
+        && data.description is string && data.description.size() <= 300
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAlbum(data) {
+      return data.keys().hasAll([
+          'title', 'slug', 'categoryId', 'eventDate', 'location',
+          'description', 'curatorialNote', 'coverPhotoId', 'isPrivate',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'slug', 'categoryId', 'eventDate', 'location',
+          'description', 'curatorialNote', 'coverPhotoId', 'isPrivate',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9-]+$')
+        && isValidId(data.categoryId)
+        && data.eventDate is string && data.eventDate.size() >= 1 && data.eventDate.size() <= 40
+        && data.location is string && data.location.size() >= 1 && data.location.size() <= 140
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 1000
+        && data.curatorialNote is string && data.curatorialNote.size() <= 1000
+        && (data.coverPhotoId == '' || isValidId(data.coverPhotoId))
+        && data.isPrivate is bool
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPhotograph(data) {
+      return data.keys().hasAll([
+          'accessionNo', 'title', 'caption', 'albumId', 'categoryId',
+          'albumIsPrivate', 'imageUrl', 'aspectRatio', 'capturedDate',
+          'photographer', 'cameraSpecs', 'isApproved', 'isPublished',
+          'downloadPermitted', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'accessionNo', 'title', 'caption', 'albumId', 'categoryId',
+          'albumIsPrivate', 'imageUrl', 'mediaType', 'aspectRatio', 'capturedDate',
+          'photographer', 'cameraSpecs', 'isApproved', 'isPublished',
+          'downloadPermitted', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.accessionNo is string && data.accessionNo.size() >= 1 && data.accessionNo.size() <= 40
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 1000
+        && isValidId(data.albumId)
+        && isValidId(data.categoryId)
+        && data.albumIsPrivate is bool
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 450000
+        && (
+          data.imageUrl.matches('^https://.*') ||
+          data.imageUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*') ||
+          data.imageUrl.matches('^/media/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$') ||
+          data.imageUrl.matches('^/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$')
+        )
+        && (!('mediaType' in data) || data.mediaType in ['image', 'video'])
+        && data.aspectRatio in ['16:9', '4:3', '3:4']
+        && data.capturedDate is string && data.capturedDate.size() >= 1 && data.capturedDate.size() <= 40
+        && data.photographer is string && data.photographer.size() >= 1 && data.photographer.size() <= 120
+        && data.cameraSpecs is string && data.cameraSpecs.size() <= 140
+        && data.isApproved is bool
+        && data.isPublished is bool
+        && data.downloadPermitted is bool
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRequest(data) {
+      return data.keys().hasAll([
+          'referenceCode', 'photoId', 'accessionNo', 'photoTitle',
+          'requesterName', 'requesterRole', 'contactEmail', 'requestType',
+          'details', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'referenceCode', 'photoId', 'accessionNo', 'photoTitle',
+          'requesterName', 'requesterRole', 'contactEmail', 'requestType',
+          'details', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.referenceCode is string && data.referenceCode.size() >= 1 && data.referenceCode.size() <= 40
+        && (data.photoId == '' || isValidId(data.photoId))
+        && data.accessionNo is string && data.accessionNo.size() <= 40
+        && data.photoTitle is string && data.photoTitle.size() <= 160
+        && data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 120
+        && data.requesterRole is string && data.requesterRole.size() >= 1 && data.requesterRole.size() <= 80
+        && data.contactEmail is string && data.contactEmail.size() >= 3 && data.contactEmail.size() <= 160 && data.contactEmail.matches('^.+@.+\\..+$')
+        && data.requestType in ['removal', 'correction', 'download_permission', 'general']
+        && data.details is string && data.details.size() >= 1 && data.details.size() <= 2000
+        && data.status in ['open', 'resolved']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminCurator(data) {
+      return data.keys().hasAll(['email', 'name', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'name', 'grantedBy', 'createdAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160 && data.email.matches('^.+@.+\\..+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuthorizedViewer(data) {
+      return data.keys().hasAll(['email', 'name', 'role', 'isActive', 'grantedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'name', 'role', 'isActive', 'grantedBy', 'createdAt', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160 && data.email.matches('^.+@.+\\..+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.isActive is bool
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoverSettings(data) {
+      return data.keys().hasAll([
+          'eyebrow', 'headline', 'description', 'primaryCtaLabel',
+          'secondaryCtaLabel', 'mediaType', 'mediaUrl', 'videoMode',
+          'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'eyebrow', 'headline', 'description', 'primaryCtaLabel',
+          'secondaryCtaLabel', 'mediaType', 'mediaUrl', 'videoMode',
+          'updatedBy', 'updatedAt'
+        ])
+        && data.eyebrow is string && data.eyebrow.size() >= 1 && data.eyebrow.size() <= 140
+        && data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 160
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 600
+        && data.primaryCtaLabel is string && data.primaryCtaLabel.size() >= 1 && data.primaryCtaLabel.size() <= 60
+        && data.secondaryCtaLabel is string && data.secondaryCtaLabel.size() >= 1 && data.secondaryCtaLabel.size() <= 60
+        && data.mediaType in ['video', 'image']
+        && data.mediaUrl is string && data.mediaUrl.size() >= 1 && data.mediaUrl.size() <= 450000
+        && (
+          data.mediaUrl.matches('^https://.*') ||
+          data.mediaUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*') ||
+          data.mediaUrl.matches('^/media/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$') ||
+          data.mediaUrl.matches('^/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$')
+        )
+        && data.videoMode in ['scroll', 'loop']
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminLockSettings(data) {
+      return data.keys().hasAll(['salt', 'hash', 'algorithm', 'iterations', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['salt', 'hash', 'algorithm', 'iterations', 'updatedBy', 'updatedAt'])
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 128 && data.salt.matches('^[0-9a-fA-F]+$')
+        && data.hash is string && data.hash.size() >= 32 && data.hash.size() <= 128 && data.hash.matches('^[0-9a-fA-F]+$')
+        && data.algorithm == 'pbkdf2-sha256'
+        && data.iterations is int && data.iterations >= 100000 && data.iterations <= 500000
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Collection Rules
+    // ---------------------------------------------------------
+
+    // Startup connection check document (no PII)
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Categories: public read, admin write
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'description', 'updatedAt'])
+        && isAdmin();
+
+      allow delete: if isVerifiedUser() && isValidId(categoryId) && isAdmin();
+    }
+
+    // Albums: public read ONLY when isPrivate == false; admins can access private albums & write
+    match /albums/{albumId} {
+      allow get: if isValidId(albumId) && (existing().isPrivate == false || isAdmin());
+      allow list: if resource.data.isPrivate == false || isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(albumId)
+        && isValidAlbum(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(albumId)
+        && isValidAlbum(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'slug', 'categoryId', 'eventDate', 'location',
+          'description', 'curatorialNote', 'coverPhotoId', 'isPrivate', 'updatedAt'
+        ])
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow delete: if isVerifiedUser() && isValidId(albumId) && isAdmin();
+    }
+
+    // Photographs:
+    // - Public read ONLY when approved, published, and parent album is non-private
+    // - Signed-in viewers can read their own uploaded submissions
+    // - Viewers can upload (create) ONLY as unapproved & unpublished into public albums
+    // - Admins have full read, approve/publish/edit, and delete rights
+    match /photographs/{photoId} {
+      allow get: if isValidId(photoId) && (
+        (existing().isApproved == true && existing().isPublished == true && existing().albumIsPrivate == false)
+        || (isSignedIn() && existing().createdBy == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if (
+        resource.data.isApproved == true
+        && resource.data.isPublished == true
+        && resource.data.albumIsPrivate == false
+      ) || (isSignedIn() && resource.data.createdBy == request.auth.uid) || isAdmin();
+
+      allow create: if isValidId(photoId)
+        && isValidPhotograph(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/albums/$(incoming().albumId))
+        && (
+          (
+            isAdmin()
+            && incoming().createdBy == request.auth.uid
+            && getAfter(/databases/$(database)/documents/albums/$(incoming().albumId)).data.isPrivate == incoming().albumIsPrivate
+            && getAfter(/databases/$(database)/documents/categories/$(incoming().categoryId)).data.name == incoming().title
+          ) || (
+            incoming().isApproved == false
+            && incoming().isPublished == false
+            && incoming().albumIsPrivate == false
+            && ((isSignedIn() && incoming().createdBy == request.auth.uid) || (!isSignedIn() && incoming().createdBy == 'viewer-guest'))
+            && getAfter(/databases/$(database)/documents/albums/$(incoming().albumId)).data.isPrivate == false
+            && getAfter(/databases/$(database)/documents/categories/$(incoming().categoryId)).data.name == incoming().title
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(photoId)
+        && isValidPhotograph(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'accessionNo', 'title', 'caption', 'albumId', 'categoryId',
+          'albumIsPrivate', 'imageUrl', 'mediaType', 'aspectRatio', 'capturedDate',
+          'photographer', 'cameraSpecs', 'isApproved', 'isPublished',
+          'downloadPermitted', 'updatedAt'
+        ])
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/albums/$(incoming().albumId))
+        && getAfter(/databases/$(database)/documents/albums/$(incoming().albumId)).data.isPrivate == incoming().albumIsPrivate
+        && (!incoming().diff(existing()).affectedKeys().hasAny(['title', 'categoryId'])
+            || getAfter(/databases/$(database)/documents/categories/$(incoming().categoryId)).data.name == incoming().title);
+
+      allow delete: if isValidId(photoId) && (
+        isAdmin()
+        || (isVerifiedUser() && existing().createdBy == request.auth.uid && existing().isApproved == false && existing().isPublished == false)
+      );
+    }
+
+    // Correction & removal requests: public validated create (status 'open'); PII reads & updates strictly admin
+    match /requests/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(requestId)
+        && isValidRequest(incoming())
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidRequest(incoming())
+        && incoming().referenceCode == existing().referenceCode
+        && incoming().requesterName == existing().requesterName
+        && incoming().requesterRole == existing().requesterRole
+        && incoming().contactEmail == existing().contactEmail
+        && incoming().requestType == existing().requestType
+        && incoming().details == existing().details
+        && incoming().photoId == existing().photoId
+        && incoming().accessionNo == existing().accessionNo
+        && incoming().photoTitle == existing().photoTitle
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && isAdmin();
+
+      allow delete: if isVerifiedUser() && isValidId(requestId) && isAdmin();
+    }
+
+    // Curator RBAC registry
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && ((isSignedIn() && request.auth.uid == adminId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(adminId)
+        && isValidAdminCurator(incoming())
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && isAdmin();
+
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(adminId) && isAdmin();
+    }
+
+    // Authorized Viewers registry (admin-managed; verified viewers may read only their own entry)
+    match /authorized_viewers/{viewerId} {
+      allow get: if isValidId(viewerId) && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow list: if isAdmin() || (
+        isVerifiedUser() &&
+        resource.data.email == request.auth.token.email
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(viewerId)
+        && isValidAuthorizedViewer(incoming())
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(viewerId)
+        && isValidAuthorizedViewer(incoming())
+        && incoming().email == existing().email
+        && incoming().grantedBy == existing().grantedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'isActive', 'updatedAt'])
+        && isAdmin();
+
+      allow delete: if isVerifiedUser() && isValidId(viewerId) && isAdmin();
+    }
+
+    // Homepage Cover Page settings ('cover' public read, 'admin_lock' admin-only read; all writes admin-only)
+    match /site_settings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        settingId == 'cover' ||
+        (settingId == 'admin_lock' && isAdmin())
+      );
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(settingId)
+        && isAdmin()
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          (settingId == 'cover' && isValidCoverSettings(incoming())) ||
+          (settingId == 'admin_lock' && isValidAdminLockSettings(incoming()))
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(settingId)
+        && isAdmin()
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          (
+            settingId == 'cover'
+            && isValidCoverSettings(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'eyebrow', 'headline', 'description', 'primaryCtaLabel',
+              'secondaryCtaLabel', 'mediaType', 'mediaUrl', 'videoMode',
+              'updatedBy', 'updatedAt'
+            ])
+          ) || (
+            settingId == 'admin_lock'
+            && isValidAdminLockSettings(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'salt', 'hash', 'algorithm', 'iterations', 'updatedBy', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(settingId)
+        && (settingId == 'cover' || settingId == 'admin_lock')
+        && isAdmin();
+    }
+  }
+}
