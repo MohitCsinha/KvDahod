@@ -438,6 +438,13 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
       setFeedback({ type: 'err', msg: res.error });
       return;
     }
+    if (res.data.updatedCount === 0) {
+      setFeedback({
+        type: 'ok',
+        msg: 'All selected frames already match that setting (no database writes needed).',
+      });
+      return;
+    }
     setFeedback({
       type: 'ok',
       msg: `${successSummary} (${res.data.updatedCount} frame${res.data.updatedCount === 1 ? '' : 's'}).`,
@@ -1710,13 +1717,25 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
             {feedback && (
               <div
                 role="status"
-                className={`rounded-sm border px-5 py-3 text-xs ${
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-sm border px-5 py-3 text-xs ${
                   feedback.type === 'ok'
                     ? 'border-[#D4A359]/40 bg-[#D4A359]/10 text-[#F4EFE6]'
                     : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
                 }`}
               >
-                {feedback.msg}
+                <span className="leading-relaxed">{feedback.msg}</span>
+                {feedback.type === 'err' &&
+                  feedback.msg.toLowerCase().includes('quota') && (
+                    <a
+                      href={FIRESTORE_UPGRADE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-amber-400/40 px-3 py-1 font-mono text-[11px] text-amber-200 uppercase hover:border-amber-300"
+                    >
+                      <span>Open Firebase Console</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
               </div>
             )}
 

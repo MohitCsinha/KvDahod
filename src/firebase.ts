@@ -114,12 +114,21 @@ function extractRawErrorMessage(error: unknown): string {
   return raw;
 }
 
+export function isQuotaExceededError(error: unknown): boolean {
+  const lower = extractRawErrorMessage(error).toLowerCase();
+  return (
+    lower.includes('quota exceeded') ||
+    lower.includes('resource-exhausted') ||
+    lower.includes('free daily')
+  );
+}
+
 export function formatUserFriendlyFirestoreError(error: unknown): string {
   const message = extractRawErrorMessage(error);
   const lower = message.toLowerCase();
 
-  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
-    return `Database daily quota exceeded. Usage resets at midnight Pacific. View details at ${FIRESTORE_UPGRADE_URL}`;
+  if (isQuotaExceededError(error)) {
+    return `Firestore daily free-tier quota exceeded (40k write units / 50k read units per day). Quota resets at midnight Pacific. View details or upgrade at ${FIRESTORE_UPGRADE_URL}`;
   }
   if (lower.includes('the client is offline') || lower.includes('unavailable')) {
     return 'Unable to reach the archive database right now. Please check your internet connection and try again.';

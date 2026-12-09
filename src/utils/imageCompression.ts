@@ -1,5 +1,5 @@
-const MAX_DATA_URL_LENGTH = 160_000;
-const MAX_DIMENSION = 1200;
+const MAX_DATA_URL_LENGTH = 75_000;
+const MAX_DIMENSION = 1080;
 
 export async function compressImageFileForFirestore(
   file: File
@@ -33,7 +33,7 @@ export async function compressImageFileForFirestore(
           targetHeight = Math.max(1, Math.round(targetHeight * scale));
         }
 
-        const scalePasses = [1, 0.72, 0.5, 0.35];
+        const scalePasses = [1, 0.72, 0.5, 0.35, 0.25];
         const qualities = [0.82, 0.68, 0.54, 0.4, 0.28];
 
         for (const scaleFactor of scalePasses) {

@@ -39,6 +39,7 @@ import {
   googleProvider,
   handleFirestoreError,
   isAuthorizedAdminEmail,
+  isQuotaExceededError,
   mapFirebaseUser,
   OperationType,
   testConnection,
@@ -1297,18 +1298,33 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     const cleanDesc = description.trim().slice(0, 300);
     const syncedTitle = trimmed.slice(0, 160);
 
+    const existingCat = categories.find((c) => c.id === categoryId);
+    const categoryChanged =
+      !existingCat ||
+      existingCat.name !== trimmed ||
+      existingCat.slug !== slug ||
+      existingCat.description !== cleanDesc;
+    const affectedPhotos = photographs.filter(
+      (p) => p.categoryId === categoryId && p.title !== syncedTitle
+    );
+
+    if (!categoryChanged && affectedPhotos.length === 0) {
+      return { ok: true };
+    }
+
     try {
       try {
-        const catBatch = writeBatch(db);
-        catBatch.update(doc(db, 'categories', categoryId), {
-          name: trimmed,
-          slug,
-          description: cleanDesc,
-          updatedAt: serverTimestamp(),
-        });
-        await catBatch.commit();
+        if (categoryChanged) {
+          const catBatch = writeBatch(db);
+          catBatch.update(doc(db, 'categories', categoryId), {
+            name: trimmed,
+            slug,
+            description: cleanDesc,
+            updatedAt: serverTimestamp(),
+          });
+          await catBatch.commit();
+        }
 
-        const affectedPhotos = photographs.filter((p) => p.categoryId === categoryId);
         const BATCH_SIZE = 200;
         for (let i = 0; i < affectedPhotos.length; i += BATCH_SIZE) {
           const photoBatch = writeBatch(db);
@@ -1466,17 +1482,38 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       isPrivate: Boolean(input.isPrivate),
     };
 
+    const albumChanged =
+      existing.title !== updatedFields.title ||
+      existing.slug !== updatedFields.slug ||
+      existing.categoryId !== updatedFields.categoryId ||
+      existing.eventDate !== updatedFields.eventDate ||
+      existing.location !== updatedFields.location ||
+      existing.description !== updatedFields.description ||
+      existing.curatorialNote !== updatedFields.curatorialNote ||
+      existing.coverPhotoId !== updatedFields.coverPhotoId ||
+      existing.isPrivate !== updatedFields.isPrivate;
+    const affectedPhotos = privacyChanged
+      ? photographs.filter(
+          (p) => p.albumId === albumId && p.albumIsPrivate !== updatedFields.isPrivate
+        )
+      : [];
+
+    if (!albumChanged && affectedPhotos.length === 0) {
+      return { ok: true };
+    }
+
     try {
       try {
-        const albumBatch = writeBatch(db);
-        albumBatch.update(doc(db, 'albums', albumId), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-        await albumBatch.commit();
+        if (albumChanged) {
+          const albumBatch = writeBatch(db);
+          albumBatch.update(doc(db, 'albums', albumId), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          });
+          await albumBatch.commit();
+        }
 
-        if (privacyChanged) {
-          const affectedPhotos = photographs.filter((p) => p.albumId === albumId);
+        if (affectedPhotos.length > 0) {
           const BATCH_SIZE = 200;
           for (let i = 0; i < affectedPhotos.length; i += BATCH_SIZE) {
             const photoBatch = writeBatch(db);
@@ -1651,8 +1688,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
             user.uid
           );
         } catch (chunkErr) {
-          await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
-          await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+          if (!isQuotaExceededError(chunkErr)) {
+            await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
+            await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+          }
           throw chunkErr;
         }
       }
@@ -1809,8 +1848,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
               user.uid
             );
           } catch (chunkErr) {
-            await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
-            await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+            if (!isQuotaExceededError(chunkErr)) {
+              await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
+              await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+            }
             throw chunkErr;
           }
         }
@@ -1839,11 +1880,24 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         });
         succeededQueueIds.push(item.queueId);
       } catch (error) {
+        const formattedErr = formatUserFriendlyFirestoreError(error);
         failed.push({
           queueId: item.queueId,
           title: displayTitle,
-          error: formatUserFriendlyFirestoreError(error),
+          error: formattedErr,
         });
+        if (isQuotaExceededError(error)) {
+          for (let j = i + 1; j < total; j += 1) {
+            const rem = items[j];
+            const remCat = categories.find((c) => c.id === rem.categoryId);
+            failed.push({
+              queueId: rem.queueId,
+              title: remCat?.name.trim().slice(0, 160) || `Frame ${j + 1}`,
+              error: formattedErr,
+            });
+          }
+          break;
+        }
       }
     }
 
@@ -2127,17 +2181,60 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'No bulk changes specified.' };
     }
 
+    const photosToUpdate = uniqueIds
+      .map((id) => photographs.find((p) => p.id === id))
+      .filter((photo): photo is Photograph => {
+        if (!photo) return false;
+        if (
+          typeof localPatch.isApproved === 'boolean' &&
+          photo.isApproved !== localPatch.isApproved
+        ) {
+          return true;
+        }
+        if (
+          typeof localPatch.isPublished === 'boolean' &&
+          photo.isPublished !== localPatch.isPublished
+        ) {
+          return true;
+        }
+        if (
+          typeof localPatch.downloadPermitted === 'boolean' &&
+          photo.downloadPermitted !== localPatch.downloadPermitted
+        ) {
+          return true;
+        }
+        if (
+          localPatch.albumId !== undefined &&
+          (photo.albumId !== localPatch.albumId ||
+            photo.albumIsPrivate !== localPatch.albumIsPrivate)
+        ) {
+          return true;
+        }
+        if (
+          localPatch.categoryId !== undefined &&
+          (photo.categoryId !== localPatch.categoryId ||
+            photo.title !== localPatch.title)
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+    if (photosToUpdate.length === 0) {
+      return { ok: true, data: { updatedCount: 0 } };
+    }
+
     try {
       const BATCH_SIZE = 200;
-      const total = uniqueIds.length;
+      const total = photosToUpdate.length;
       onProgress?.(0, total);
 
       for (let i = 0; i < total; i += BATCH_SIZE) {
-        const chunk = uniqueIds.slice(i, i + BATCH_SIZE);
+        const chunk = photosToUpdate.slice(i, i + BATCH_SIZE);
         try {
           const batch = writeBatch(db);
-          for (const photoId of chunk) {
-            batch.update(doc(db, 'photographs', photoId), firestorePatch);
+          for (const photo of chunk) {
+            batch.update(doc(db, 'photographs', photo.id), firestorePatch);
           }
           await batch.commit();
         } catch (error) {
@@ -2146,15 +2243,15 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         onProgress?.(Math.min(i + chunk.length, total), total);
       }
 
-      const idSet = new Set(uniqueIds);
+      const updatedIdSet = new Set(photosToUpdate.map((p) => p.id));
       const now = Date.now();
       setPhotographs((prev) =>
         prev.map((p) =>
-          idSet.has(p.id) ? { ...p, ...localPatch, updatedAtMs: now } : p
+          updatedIdSet.has(p.id) ? { ...p, ...localPatch, updatedAtMs: now } : p
         )
       );
 
-      return { ok: true, data: { updatedCount: uniqueIds.length } };
+      return { ok: true, data: { updatedCount: photosToUpdate.length } };
     } catch (error) {
       return { ok: false, error: formatUserFriendlyFirestoreError(error) };
     }
@@ -2522,14 +2619,31 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       videoMode,
     };
 
+    const coverUnchanged =
+      !input.videoFile &&
+      coverSettings.eyebrow === coverData.eyebrow &&
+      coverSettings.headline === coverData.headline &&
+      coverSettings.description === coverData.description &&
+      coverSettings.primaryCtaLabel === coverData.primaryCtaLabel &&
+      coverSettings.secondaryCtaLabel === coverData.secondaryCtaLabel &&
+      coverSettings.mediaType === coverData.mediaType &&
+      coverSettings.mediaUrl === coverData.mediaUrl &&
+      coverSettings.videoMode === coverData.videoMode;
+    if (coverUnchanged) {
+      return { ok: true };
+    }
+
     const path = 'site_settings/cover';
     try {
-      if (isChunkedFirestoreVideoUrl(coverSettings.mediaUrl) || input.videoFile) {
+      const hadChunkedCover = isChunkedFirestoreVideoUrl(coverSettings.mediaUrl);
+      if (hadChunkedCover || input.videoFile) {
         if (coverSettings.mediaUrl) {
           invalidateResolvedMediaUrl(coverSettings.mediaUrl);
         }
         invalidateResolvedMediaUrl(mediaUrl);
-        await deleteMediaChunksFromFirestore('site_settings', 'cover');
+        if (hadChunkedCover) {
+          await deleteMediaChunksFromFirestore('site_settings', 'cover');
+        }
       }
 
       try {
@@ -2572,8 +2686,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     try {
       if (isChunkedFirestoreVideoUrl(coverSettings.mediaUrl)) {
         invalidateResolvedMediaUrl(coverSettings.mediaUrl);
+        await deleteMediaChunksFromFirestore('site_settings', 'cover').catch(() => {});
       }
-      await deleteMediaChunksFromFirestore('site_settings', 'cover').catch(() => {});
 
       try {
         await deleteDoc(doc(db, 'site_settings', 'cover'));
