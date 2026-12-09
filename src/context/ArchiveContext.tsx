@@ -4,13 +4,19 @@ import {
   deleteDoc,
   doc,
   DocumentData,
+  DocumentSnapshot,
   getDoc,
   getDocs,
   limit,
   orderBy,
+  Query,
   query,
+  QueryConstraint,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
@@ -58,6 +64,14 @@ import {
   derivePasscodeHashHex,
   generatePasscodeSaltHex,
 } from '../utils/adminPasscode';
+import {
+  buildChunkedVideoRefUrl,
+  deleteMediaChunksFromFirestore,
+  InspectedVideoFile,
+  invalidateResolvedMediaUrl,
+  isChunkedFirestoreVideoUrl,
+  uploadVideoChunksToFirestore,
+} from '../utils/videoMedia';
 
 const COVER_CACHE_STORAGE_KEY = 'kvd_cover_settings_firebase_v1';
 const COVER_SYNC_AT_KEY = 'kvd_cover_sync_at_firebase_v1';
@@ -93,6 +107,7 @@ export interface NewPhotoInput {
   albumId: string;
   categoryId: string;
   imageUrl: string;
+  videoFile?: InspectedVideoFile;
   mediaType?: MediaType;
   aspectRatio: '16:9' | '4:3' | '3:4';
   capturedDate: string;
@@ -143,6 +158,14 @@ export interface BulkUploadSummary {
   failed: { queueId: string; title: string; error: string }[];
 }
 
+export interface BulkPhotoUpdateInput {
+  isApproved?: boolean;
+  isPublished?: boolean;
+  downloadPermitted?: boolean;
+  albumId?: string;
+  categoryId?: string;
+}
+
 export interface NewAuthorizedViewerInput {
   email: string;
   name: string;
@@ -157,6 +180,7 @@ export interface CoverSettingsInput {
   secondaryCtaLabel: string;
   mediaType: MediaType;
   mediaUrl: string;
+  videoFile?: InspectedVideoFile;
   videoMode: CoverVideoMode;
 }
 
@@ -228,6 +252,15 @@ interface ArchiveContextValue {
   togglePhotoPublished: (photoId: string) => Promise<MutationResult>;
   togglePhotoDownload: (photoId: string) => Promise<MutationResult>;
   deletePhotograph: (photoId: string) => Promise<MutationResult>;
+  bulkUpdatePhotographs: (
+    photoIds: string[],
+    input: BulkPhotoUpdateInput,
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<MutationResult<{ updatedCount: number }>>;
+  bulkDeletePhotographs: (
+    photoIds: string[],
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<MutationResult<{ deletedCount: number }>>;
   submitRequest: (
     input: NewRequestInput
   ) => Promise<MutationResult<CorrectionRequest>>;
@@ -957,6 +990,43 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, isAdmin, user]);
 
+  const fetchAllCollectionDocs = useCallback(
+    async (
+      collectionPath: string,
+      constraints: QueryConstraint[]
+    ): Promise<QueryDocumentSnapshot<DocumentData>[]> => {
+      const PAGE_SIZE = 250;
+      const allDocs: QueryDocumentSnapshot<DocumentData>[] = [];
+      let cursor: DocumentSnapshot<DocumentData> | null = null;
+
+      while (true) {
+        let snap: QuerySnapshot<DocumentData>;
+        try {
+          const q: Query<DocumentData> = cursor
+            ? query(
+                collection(db, collectionPath),
+                ...constraints,
+                startAfter(cursor),
+                limit(PAGE_SIZE)
+              )
+            : query(collection(db, collectionPath), ...constraints, limit(PAGE_SIZE));
+          snap = await getDocs(q);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.LIST, collectionPath);
+        }
+
+        allDocs.push(...snap.docs);
+        if (snap.docs.length < PAGE_SIZE) {
+          break;
+        }
+        cursor = snap.docs[snap.docs.length - 1];
+      }
+
+      return allDocs;
+    },
+    []
+  );
+
   const ensureArchiveLoaded = useCallback(
     async (force = false) => {
       if (!authReady) return;
@@ -979,57 +1049,31 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         setDbError(null);
 
         try {
-          let catSnap;
-          try {
-            const catQuery = query(
-              collection(db, 'categories'),
-              orderBy('name', 'asc'),
-              limit(40)
-            );
-            catSnap = await getDocs(catQuery);
-          } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'categories');
-          }
-          setCategories(catSnap.docs.map((d) => mapCategoryDoc(d.id, d.data())));
+          const catDocs = await fetchAllCollectionDocs('categories', [
+            orderBy('name', 'asc'),
+          ]);
+          setCategories(catDocs.map((d) => mapCategoryDoc(d.id, d.data())));
 
-          let albumSnap;
-          try {
-            const albumQuery = isAdmin
-              ? query(collection(db, 'albums'), orderBy('createdAt', 'desc'), limit(40))
-              : query(
-                  collection(db, 'albums'),
-                  where('isPrivate', '==', false),
-                  limit(40)
-                );
-            albumSnap = await getDocs(albumQuery);
-          } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'albums');
-          }
-          const loadedAlbums = albumSnap.docs
+          const albumDocs = await fetchAllCollectionDocs(
+            'albums',
+            isAdmin ? [orderBy('createdAt', 'desc')] : [where('isPrivate', '==', false)]
+          );
+          const loadedAlbums = albumDocs
             .map((d) => mapAlbumDoc(d.id, d.data()))
             .sort((a, b) => b.createdAtMs - a.createdAtMs);
           setAlbums(loadedAlbums);
 
-          let photoSnap;
-          try {
-            const photoQuery = isAdmin
-              ? query(
-                  collection(db, 'photographs'),
-                  orderBy('createdAt', 'desc'),
-                  limit(60)
-                )
-              : query(
-                  collection(db, 'photographs'),
+          const photoDocs = await fetchAllCollectionDocs(
+            'photographs',
+            isAdmin
+              ? [orderBy('createdAt', 'desc')]
+              : [
                   where('isApproved', '==', true),
                   where('isPublished', '==', true),
                   where('albumIsPrivate', '==', false),
-                  limit(60)
-                );
-            photoSnap = await getDocs(photoQuery);
-          } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'photographs');
-          }
-          const loadedPhotos = photoSnap.docs
+                ]
+          );
+          const loadedPhotos = photoDocs
             .map((d) => mapPhotographDoc(d.id, d.data()))
             .sort((a, b) => b.createdAtMs - a.createdAtMs);
           setPhotographs(loadedPhotos);
@@ -1047,7 +1091,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       archivePromiseRef.current = promise;
       return promise;
     },
-    [authReady, isAdmin]
+    [authReady, isAdmin, fetchAllCollectionDocs]
   );
 
   const ensureAdminDataLoaded = useCallback(
@@ -1058,32 +1102,16 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
       const run = async () => {
         try {
-          let reqSnap;
-          try {
-            const reqQuery = query(
-              collection(db, 'requests'),
-              orderBy('createdAt', 'desc'),
-              limit(80)
-            );
-            reqSnap = await getDocs(reqQuery);
-          } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'requests');
-          }
-          setRequests(reqSnap.docs.map((d) => mapRequestDoc(d.id, d.data())));
+          const reqDocs = await fetchAllCollectionDocs('requests', [
+            orderBy('createdAt', 'desc'),
+          ]);
+          setRequests(reqDocs.map((d) => mapRequestDoc(d.id, d.data())));
 
-          let viewerSnap;
-          try {
-            const viewerQuery = query(
-              collection(db, 'authorized_viewers'),
-              orderBy('createdAt', 'desc'),
-              limit(100)
-            );
-            viewerSnap = await getDocs(viewerQuery);
-          } catch (error) {
-            handleFirestoreError(error, OperationType.LIST, 'authorized_viewers');
-          }
+          const viewerDocs = await fetchAllCollectionDocs('authorized_viewers', [
+            orderBy('createdAt', 'desc'),
+          ]);
           setAuthorizedViewers(
-            viewerSnap.docs.map((d) => mapAuthorizedViewerDoc(d.id, d.data()))
+            viewerDocs.map((d) => mapAuthorizedViewerDoc(d.id, d.data()))
           );
 
           adminLoadedRef.current = true;
@@ -1098,7 +1126,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       adminPromiseRef.current = promise;
       return promise;
     },
-    [authReady, isAdmin, adminPortalUnlocked]
+    [authReady, isAdmin, adminPortalUnlocked, fetchAllCollectionDocs]
   );
 
   useEffect(() => {
@@ -1271,22 +1299,28 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
     try {
       try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'categories', categoryId), {
+        const catBatch = writeBatch(db);
+        catBatch.update(doc(db, 'categories', categoryId), {
           name: trimmed,
           slug,
           description: cleanDesc,
           updatedAt: serverTimestamp(),
         });
+        await catBatch.commit();
 
         const affectedPhotos = photographs.filter((p) => p.categoryId === categoryId);
-        for (const photo of affectedPhotos) {
-          batch.update(doc(db, 'photographs', photo.id), {
-            title: syncedTitle,
-            updatedAt: serverTimestamp(),
-          });
+        const BATCH_SIZE = 200;
+        for (let i = 0; i < affectedPhotos.length; i += BATCH_SIZE) {
+          const photoBatch = writeBatch(db);
+          const slice = affectedPhotos.slice(i, i + BATCH_SIZE);
+          for (const photo of slice) {
+            photoBatch.update(doc(db, 'photographs', photo.id), {
+              title: syncedTitle,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await photoBatch.commit();
         }
-        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `categories/${categoryId}`);
       }
@@ -1434,22 +1468,28 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
     try {
       try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'albums', albumId), {
+        const albumBatch = writeBatch(db);
+        albumBatch.update(doc(db, 'albums', albumId), {
           ...updatedFields,
           updatedAt: serverTimestamp(),
         });
+        await albumBatch.commit();
 
         if (privacyChanged) {
           const affectedPhotos = photographs.filter((p) => p.albumId === albumId);
-          for (const photo of affectedPhotos) {
-            batch.update(doc(db, 'photographs', photo.id), {
-              albumIsPrivate: updatedFields.isPrivate,
-              updatedAt: serverTimestamp(),
-            });
+          const BATCH_SIZE = 200;
+          for (let i = 0; i < affectedPhotos.length; i += BATCH_SIZE) {
+            const photoBatch = writeBatch(db);
+            const slice = affectedPhotos.slice(i, i + BATCH_SIZE);
+            for (const photo of slice) {
+              photoBatch.update(doc(db, 'photographs', photo.id), {
+                albumIsPrivate: updatedFields.isPrivate,
+                updatedAt: serverTimestamp(),
+              });
+            }
+            await photoBatch.commit();
           }
         }
-        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `albums/${albumId}`);
       }
@@ -1515,6 +1555,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     url.startsWith('data:image/jpeg;base64,') ||
     url.startsWith('data:image/png;base64,') ||
     url.startsWith('data:image/webp;base64,') ||
+    /^data:video\/(mp4|webm|quicktime|x-m4v);base64,/.test(url) ||
+    /^firestore-video:\/\/photographs\/[a-zA-Z0-9_-]+\?ext=(mp4|webm|mov|m4v)$/.test(url) ||
     /^\/media\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url) ||
     /^\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url);
 
@@ -1532,25 +1574,34 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
     const title = category.name.trim().slice(0, 160);
     const caption = input.caption.trim().slice(0, 1000);
-    const imageUrl = input.imageUrl.trim();
+    const hasVideoFile = Boolean(input.videoFile);
+    const preliminaryUrl = input.imageUrl.trim();
+    const mediaType: MediaType = hasVideoFile
+      ? 'video'
+      : input.mediaType ?? inferMediaTypeFromUrl(preliminaryUrl);
+    const id = generateId(mediaType === 'video' ? 'vid' : 'pho');
+
+    const imageUrl = input.videoFile
+      ? input.videoFile.inlineDataUrl ??
+        buildChunkedVideoRefUrl('photographs', id, input.videoFile.ext)
+      : preliminaryUrl;
+
     if (!title || !caption || !imageUrl) {
-      return { ok: false, error: 'Category, caption, and photo or video URL are required.' };
+      return { ok: false, error: 'Category, caption, and photo or video file/URL are required.' };
     }
     if (!isValidStoredMediaUrl(imageUrl)) {
       return {
         ok: false,
-        error: 'Media must be a compressed photo upload or a valid https:// URL.',
+        error: 'Media must be a compressed photo, MP4/WebM/MOV video, or a valid https:// URL.',
       };
     }
     if (imageUrl.length > 450000) {
       return {
         ok: false,
-        error: 'Image payload exceeds database size limit. Compress the photo or use an https:// URL.',
+        error: 'Media payload exceeds database size limit. Compress the file or use an https:// URL.',
       };
     }
 
-    const mediaType: MediaType = input.mediaType ?? inferMediaTypeFromUrl(imageUrl);
-    const id = generateId(mediaType === 'video' ? 'vid' : 'pho');
     const { yearSuffix, nextNumber } = getNextAccessionSequence();
     const accessionNo = (
       input.accessionNo?.trim() ||
@@ -1590,6 +1641,22 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.CREATE, `photographs/${id}`);
       }
 
+      if (input.videoFile && !input.videoFile.inlineDataUrl) {
+        try {
+          await uploadVideoChunksToFirestore(
+            'photographs',
+            id,
+            input.videoFile.file,
+            input.videoFile.mimeType,
+            user.uid
+          );
+        } catch (chunkErr) {
+          await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
+          await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+          throw chunkErr;
+        }
+      }
+
       const now = Date.now();
       const created: Photograph = {
         id,
@@ -1627,7 +1694,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
     }
     if (items.length === 0) {
-      return { ok: false, error: 'Add at least one photo or media URL to the bulk queue.' };
+      return { ok: false, error: 'Add at least one photo, video, or media URL to the bulk queue.' };
     }
 
     const { yearSuffix, nextNumber } = getNextAccessionSequence();
@@ -1655,13 +1722,22 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       }
 
       const caption = item.caption.trim().slice(0, 1000);
-      const imageUrl = item.imageUrl.trim();
+      const hasVideoFile = Boolean(item.videoFile);
+      const preliminaryUrl = item.imageUrl.trim();
+      const mediaType: MediaType = hasVideoFile
+        ? 'video'
+        : item.mediaType ?? inferMediaTypeFromUrl(preliminaryUrl);
+      const id = generateId(mediaType === 'video' ? 'vid' : 'pho');
+      const imageUrl = item.videoFile
+        ? item.videoFile.inlineDataUrl ??
+          buildChunkedVideoRefUrl('photographs', id, item.videoFile.ext)
+        : preliminaryUrl;
 
       if (!displayTitle || !caption || !imageUrl) {
         failed.push({
           queueId: item.queueId,
           title: displayTitle,
-          error: 'Title, caption, and compressed photo or HTTPS URL are required.',
+          error: 'Title, caption, and photo, video, or HTTPS URL are required.',
         });
         continue;
       }
@@ -1670,7 +1746,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         failed.push({
           queueId: item.queueId,
           title: displayTitle,
-          error: 'Media must be a compressed photo upload or an https:// URL.',
+          error: 'Media must be a compressed photo, MP4/WebM/MOV video, or an https:// URL.',
         });
         continue;
       }
@@ -1679,13 +1755,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         failed.push({
           queueId: item.queueId,
           title: displayTitle,
-          error: 'Image payload exceeds database size limit.',
+          error: 'Media payload exceeds database size limit.',
         });
         continue;
       }
 
-      const mediaType: MediaType = item.mediaType ?? inferMediaTypeFromUrl(imageUrl);
-      const id = generateId(mediaType === 'video' ? 'vid' : 'pho');
       const accessionNo = (
         item.accessionNo?.trim() ||
         `KVD-${yearSuffix}-${String(seq).padStart(3, '0')}`
@@ -1723,6 +1797,22 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           });
         } catch (error) {
           handleFirestoreError(error, OperationType.CREATE, `photographs/${id}`);
+        }
+
+        if (item.videoFile && !item.videoFile.inlineDataUrl) {
+          try {
+            await uploadVideoChunksToFirestore(
+              'photographs',
+              id,
+              item.videoFile.file,
+              item.videoFile.mimeType,
+              user.uid
+            );
+          } catch (chunkErr) {
+            await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
+            await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+            throw chunkErr;
+          }
         }
 
         const now = Date.now();
@@ -1928,7 +2018,13 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     if (!user || !isAdmin || !adminPortalUnlocked) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
     }
+    const targetPhoto = photographs.find((p) => p.id === photoId);
     try {
+      if (targetPhoto && isChunkedFirestoreVideoUrl(targetPhoto.imageUrl)) {
+        invalidateResolvedMediaUrl(targetPhoto.imageUrl);
+        await deleteMediaChunksFromFirestore('photographs', photoId);
+      }
+
       try {
         await deleteDoc(doc(db, 'photographs', photoId));
       } catch (error) {
@@ -1960,6 +2056,184 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       );
 
       return { ok: true };
+    } catch (error) {
+      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
+    }
+  };
+
+  const bulkUpdatePhotographs = async (
+    photoIds: string[],
+    input: BulkPhotoUpdateInput,
+    onProgress?: (done: number, total: number) => void
+  ): Promise<MutationResult<{ updatedCount: number }>> => {
+    if (!user || !isAdmin || !adminPortalUnlocked) {
+      return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
+    }
+    const uniqueIds = Array.from(
+      new Set(photoIds.filter((id) => photographs.some((p) => p.id === id)))
+    );
+    if (uniqueIds.length === 0) {
+      return { ok: false, error: 'Select at least one frame to update.' };
+    }
+
+    const targetAlbum =
+      input.albumId !== undefined
+        ? albums.find((a) => a.id === input.albumId)
+        : undefined;
+    if (input.albumId !== undefined && !targetAlbum) {
+      return { ok: false, error: 'Selected album was not found.' };
+    }
+
+    const targetCategory =
+      input.categoryId !== undefined
+        ? categories.find((c) => c.id === input.categoryId)
+        : undefined;
+    if (input.categoryId !== undefined && !targetCategory) {
+      return { ok: false, error: 'Selected category was not found.' };
+    }
+
+    const firestorePatch: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    const localPatch: Partial<Photograph> = {};
+
+    if (typeof input.isApproved === 'boolean') {
+      firestorePatch.isApproved = input.isApproved;
+      localPatch.isApproved = input.isApproved;
+    }
+    if (typeof input.isPublished === 'boolean') {
+      firestorePatch.isPublished = input.isPublished;
+      localPatch.isPublished = input.isPublished;
+    }
+    if (typeof input.downloadPermitted === 'boolean') {
+      firestorePatch.downloadPermitted = input.downloadPermitted;
+      localPatch.downloadPermitted = input.downloadPermitted;
+    }
+    if (targetAlbum) {
+      firestorePatch.albumId = targetAlbum.id;
+      firestorePatch.albumIsPrivate = targetAlbum.isPrivate;
+      localPatch.albumId = targetAlbum.id;
+      localPatch.albumIsPrivate = targetAlbum.isPrivate;
+    }
+    if (targetCategory) {
+      const syncedTitle = targetCategory.name.trim().slice(0, 160);
+      firestorePatch.categoryId = targetCategory.id;
+      firestorePatch.title = syncedTitle;
+      localPatch.categoryId = targetCategory.id;
+      localPatch.title = syncedTitle;
+    }
+
+    if (Object.keys(localPatch).length === 0) {
+      return { ok: false, error: 'No bulk changes specified.' };
+    }
+
+    try {
+      const BATCH_SIZE = 200;
+      const total = uniqueIds.length;
+      onProgress?.(0, total);
+
+      for (let i = 0; i < total; i += BATCH_SIZE) {
+        const chunk = uniqueIds.slice(i, i + BATCH_SIZE);
+        try {
+          const batch = writeBatch(db);
+          for (const photoId of chunk) {
+            batch.update(doc(db, 'photographs', photoId), firestorePatch);
+          }
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, 'photographs');
+        }
+        onProgress?.(Math.min(i + chunk.length, total), total);
+      }
+
+      const idSet = new Set(uniqueIds);
+      const now = Date.now();
+      setPhotographs((prev) =>
+        prev.map((p) =>
+          idSet.has(p.id) ? { ...p, ...localPatch, updatedAtMs: now } : p
+        )
+      );
+
+      return { ok: true, data: { updatedCount: uniqueIds.length } };
+    } catch (error) {
+      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
+    }
+  };
+
+  const bulkDeletePhotographs = async (
+    photoIds: string[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<MutationResult<{ deletedCount: number }>> => {
+    if (!user || !isAdmin || !adminPortalUnlocked) {
+      return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
+    }
+    const targetPhotos = Array.from(new Set(photoIds))
+      .map((id) => photographs.find((p) => p.id === id))
+      .filter((p): p is Photograph => Boolean(p));
+
+    if (targetPhotos.length === 0) {
+      return { ok: false, error: 'Select at least one frame to delete.' };
+    }
+
+    try {
+      const total = targetPhotos.length;
+      let completed = 0;
+      onProgress?.(0, total);
+
+      for (const photo of targetPhotos) {
+        if (isChunkedFirestoreVideoUrl(photo.imageUrl)) {
+          invalidateResolvedMediaUrl(photo.imageUrl);
+          await deleteMediaChunksFromFirestore('photographs', photo.id);
+        }
+      }
+
+      const BATCH_SIZE = 200;
+      for (let i = 0; i < targetPhotos.length; i += BATCH_SIZE) {
+        const chunk = targetPhotos.slice(i, i + BATCH_SIZE);
+        try {
+          const batch = writeBatch(db);
+          for (const photo of chunk) {
+            batch.delete(doc(db, 'photographs', photo.id));
+          }
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, 'photographs');
+        }
+        completed += chunk.length;
+        onProgress?.(completed, total);
+      }
+
+      const deletedIdSet = new Set(targetPhotos.map((p) => p.id));
+      const affectedAlbums = albums.filter((a) => deletedIdSet.has(a.coverPhotoId));
+      for (let i = 0; i < affectedAlbums.length; i += BATCH_SIZE) {
+        const chunk = affectedAlbums.slice(i, i + BATCH_SIZE);
+        try {
+          const batch = writeBatch(db);
+          for (const alb of chunk) {
+            batch.update(doc(db, 'albums', alb.id), {
+              coverPhotoId: '',
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, 'albums');
+        }
+      }
+
+      const now = Date.now();
+      setPhotographs((prev) => prev.filter((p) => !deletedIdSet.has(p.id)));
+      if (affectedAlbums.length > 0) {
+        setAlbums((prev) =>
+          prev.map((a) =>
+            deletedIdSet.has(a.coverPhotoId)
+              ? { ...a, coverPhotoId: '', updatedAtMs: now }
+              : a
+          )
+        );
+      }
+
+      return { ok: true, data: { deletedCount: targetPhotos.length } };
     } catch (error) {
       return { ok: false, error: formatUserFriendlyFirestoreError(error) };
     }
@@ -2180,6 +2454,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     url.startsWith('data:image/jpeg;base64,') ||
     url.startsWith('data:image/png;base64,') ||
     url.startsWith('data:image/webp;base64,') ||
+    /^data:video\/(mp4|webm|quicktime|x-m4v);base64,/.test(url) ||
+    /^firestore-video:\/\/(photographs\/[a-zA-Z0-9_-]+|site_settings\/cover)\?ext=(mp4|webm|mov|m4v)$/.test(
+      url
+    ) ||
     /^\/media\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url) ||
     /^\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url);
 
@@ -2195,7 +2473,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     const description = input.description.trim().slice(0, 600);
     const primaryCtaLabel = input.primaryCtaLabel.trim().slice(0, 60);
     const secondaryCtaLabel = input.secondaryCtaLabel.trim().slice(0, 60);
-    const mediaUrl = input.mediaUrl.trim();
+    const mediaUrl = input.videoFile
+      ? input.videoFile.inlineDataUrl ??
+        buildChunkedVideoRefUrl('site_settings', 'cover', input.videoFile.ext)
+      : input.mediaUrl.trim();
 
     if (
       !eyebrow ||
@@ -2213,18 +2494,22 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     if (!mediaUrl || !isValidCoverMediaUrl(mediaUrl)) {
       return {
         ok: false,
-        error: 'Cover media must be an uploaded photo, /videos/* clip, or https:// URL.',
+        error: 'Cover media must be an uploaded photo, uploaded MP4/WebM/MOV video, /videos/* clip, or https:// URL.',
       };
     }
 
     if (mediaUrl.length > 450000) {
       return {
         ok: false,
-        error: 'Cover image exceeds database size limit. Compress it or use an https:// URL.',
+        error: 'Cover media exceeds database size limit. Compress it or use an https:// URL.',
       };
     }
 
-    const mediaType: MediaType = input.mediaType === 'image' ? 'image' : 'video';
+    const mediaType: MediaType = input.videoFile
+      ? 'video'
+      : input.mediaType === 'image'
+      ? 'image'
+      : 'video';
     const videoMode: CoverVideoMode = input.videoMode === 'loop' ? 'loop' : 'scroll';
     const coverData = {
       eyebrow,
@@ -2239,6 +2524,14 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
     const path = 'site_settings/cover';
     try {
+      if (isChunkedFirestoreVideoUrl(coverSettings.mediaUrl) || input.videoFile) {
+        if (coverSettings.mediaUrl) {
+          invalidateResolvedMediaUrl(coverSettings.mediaUrl);
+        }
+        invalidateResolvedMediaUrl(mediaUrl);
+        await deleteMediaChunksFromFirestore('site_settings', 'cover');
+      }
+
       try {
         await setDoc(doc(db, 'site_settings', 'cover'), {
           ...coverData,
@@ -2247,6 +2540,16 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         });
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, path);
+      }
+
+      if (input.videoFile && !input.videoFile.inlineDataUrl) {
+        await uploadVideoChunksToFirestore(
+          'site_settings',
+          'cover',
+          input.videoFile.file,
+          input.videoFile.mimeType,
+          user.uid
+        );
       }
 
       const nextCover: CoverPageSettings = {
@@ -2267,6 +2570,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
     }
     try {
+      if (isChunkedFirestoreVideoUrl(coverSettings.mediaUrl)) {
+        invalidateResolvedMediaUrl(coverSettings.mediaUrl);
+      }
+      await deleteMediaChunksFromFirestore('site_settings', 'cover').catch(() => {});
+
       try {
         await deleteDoc(doc(db, 'site_settings', 'cover'));
       } catch (error) {
@@ -2329,6 +2637,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         togglePhotoPublished,
         togglePhotoDownload,
         deletePhotograph,
+        bulkUpdatePhotographs,
+        bulkDeletePhotographs,
         submitRequest,
         toggleRequestStatus,
         deleteRequest,

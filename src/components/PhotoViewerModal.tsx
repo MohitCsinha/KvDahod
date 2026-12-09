@@ -13,10 +13,26 @@ import {
 import { useEffect, useState } from 'react';
 import { useArchive } from '../context/ArchiveContext';
 import { Album, isVideoMedia, Photograph, RequestType } from '../types/archive';
+import { parseChunkedFirestoreVideoUrl, resolveMediaUrl } from '../utils/videoMedia';
 import { ArchivalMedia } from './ArchivalMedia';
 
 function inferDownloadExtension(url: string, isVideo: boolean): string {
-  const clean = url.trim().toLowerCase().split('?')[0].split('#')[0];
+  const trimmed = url.trim().toLowerCase();
+  const parsedChunk = parseChunkedFirestoreVideoUrl(trimmed);
+  if (parsedChunk) {
+    return parsedChunk.ext;
+  }
+  if (trimmed.startsWith('data:video/webm')) return 'webm';
+  if (trimmed.startsWith('data:video/quicktime')) return 'mov';
+  if (trimmed.startsWith('data:video/x-m4v') || trimmed.startsWith('data:video/m4v')) {
+    return 'm4v';
+  }
+  if (trimmed.startsWith('data:video/mp4')) return 'mp4';
+  if (trimmed.startsWith('data:image/png')) return 'png';
+  if (trimmed.startsWith('data:image/webp')) return 'webp';
+  if (trimmed.startsWith('data:image/jpeg')) return 'jpg';
+
+  const clean = trimmed.split('?')[0].split('#')[0];
   if (isVideo) {
     if (clean.endsWith('.webm')) return 'webm';
     if (clean.endsWith('.mov')) return 'mov';
@@ -128,7 +144,8 @@ export function PhotoViewerModal({
     const ext = inferDownloadExtension(photo.imageUrl, isVideo);
 
     try {
-      const response = await fetch(photo.imageUrl);
+      const downloadableUrl = await resolveMediaUrl(photo.imageUrl);
+      const response = await fetch(downloadableUrl);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -140,13 +157,15 @@ export function PhotoViewerModal({
       URL.revokeObjectURL(url);
       setDownloadNotice(true);
     } catch {
-      const link = document.createElement('a');
-      link.href = photo.imageUrl;
-      link.download = `${photo.accessionNo}.${ext}`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setDownloadNotice(true);
+      if (photo.imageUrl.startsWith('https://') || photo.imageUrl.startsWith('/')) {
+        const link = document.createElement('a');
+        link.href = photo.imageUrl;
+        link.download = `${photo.accessionNo}.${ext}`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setDownloadNotice(true);
+      }
     }
   };
 

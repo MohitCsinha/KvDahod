@@ -1,5 +1,5 @@
-const MAX_DATA_URL_LENGTH = 90_000;
-const MAX_DIMENSION = 960;
+const MAX_DATA_URL_LENGTH = 160_000;
+const MAX_DIMENSION = 1200;
 
 export async function compressImageFileForFirestore(
   file: File
@@ -29,43 +29,30 @@ export async function compressImageFileForFirestore(
         let targetHeight = naturalHeight;
         if (Math.max(targetWidth, targetHeight) > MAX_DIMENSION) {
           const scale = MAX_DIMENSION / Math.max(targetWidth, targetHeight);
-          targetWidth = Math.round(targetWidth * scale);
-          targetHeight = Math.round(targetHeight * scale);
+          targetWidth = Math.max(1, Math.round(targetWidth * scale));
+          targetHeight = Math.max(1, Math.round(targetHeight * scale));
         }
 
-        const canvas = document.createElement('canvas');
-        canvas.width = targetWidth;
-        canvas.height = targetHeight;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          URL.revokeObjectURL(objectUrl);
-          resolve({ ok: false, error: 'Unable to process image in this browser.' });
-          return;
-        }
-        ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+        const scalePasses = [1, 0.72, 0.5, 0.35];
+        const qualities = [0.82, 0.68, 0.54, 0.4, 0.28];
 
-        const qualities = [0.8, 0.68, 0.56, 0.44, 0.34];
-        for (const q of qualities) {
-          const dataUrl = canvas.toDataURL('image/jpeg', q);
-          if (dataUrl.length <= MAX_DATA_URL_LENGTH) {
+        for (const scaleFactor of scalePasses) {
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(targetWidth * scaleFactor));
+          canvas.height = Math.max(1, Math.round(targetHeight * scaleFactor));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
             URL.revokeObjectURL(objectUrl);
-            resolve({ ok: true, dataUrl, aspectRatio });
+            resolve({ ok: false, error: 'Unable to process image in this browser.' });
             return;
           }
-        }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-        // Second pass with smaller dimensions if image is very detailed
-        const smallCanvas = document.createElement('canvas');
-        smallCanvas.width = Math.round(targetWidth * 0.65);
-        smallCanvas.height = Math.round(targetHeight * 0.65);
-        const smallCtx = smallCanvas.getContext('2d');
-        if (smallCtx) {
-          smallCtx.drawImage(img, 0, 0, smallCanvas.width, smallCanvas.height);
-          for (const q of [0.58, 0.42]) {
-            const fallbackUrl = smallCanvas.toDataURL('image/jpeg', q);
-            if (fallbackUrl.length <= MAX_DATA_URL_LENGTH) {
+          for (const q of qualities) {
+            const dataUrl = canvas.toDataURL('image/jpeg', q);
+            if (dataUrl.length <= MAX_DATA_URL_LENGTH) {
               URL.revokeObjectURL(objectUrl);
-              resolve({ ok: true, dataUrl: fallbackUrl, aspectRatio });
+              resolve({ ok: true, dataUrl, aspectRatio });
               return;
             }
           }
@@ -74,7 +61,7 @@ export async function compressImageFileForFirestore(
         URL.revokeObjectURL(objectUrl);
         resolve({
           ok: false,
-          error: 'Image file is too large even after compression. Use a smaller photo or an HTTPS image URL.',
+          error: 'Image file could not be compressed cleanly. Try another image or an HTTPS image URL.',
         });
       } catch {
         URL.revokeObjectURL(objectUrl);

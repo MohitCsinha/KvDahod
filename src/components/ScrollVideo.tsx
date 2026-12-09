@@ -2,6 +2,7 @@ import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import React, { useLayoutEffect, useRef } from 'react';
 import { CoverVideoMode } from '../types/archive';
+import { useResolvedMediaUrl } from '../utils/videoMedia';
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -18,12 +19,13 @@ export default function ScrollVideo({
 }: ScrollVideoProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const { resolvedUrl } = useResolvedMediaUrl(videoSrc);
 
   useLayoutEffect(() => {
     const section = sectionRef.current;
     const video = videoRef.current;
 
-    if (!section || !video) return;
+    if (!section || !video || !resolvedUrl) return;
 
     if (mode === 'loop') {
       video.play().catch(() => {});
@@ -100,7 +102,7 @@ export default function ScrollVideo({
       }
       ctx?.revert();
     };
-  }, [videoSrc, mode]);
+  }, [resolvedUrl, mode]);
 
   return (
     <section
@@ -109,7 +111,7 @@ export default function ScrollVideo({
     >
       <video
         ref={videoRef}
-        src={videoSrc}
+        src={resolvedUrl || undefined}
         autoPlay={mode === 'loop'}
         loop={mode === 'loop'}
         muted

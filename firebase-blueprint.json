@@ -174,7 +174,7 @@
         },
         "imageUrl": {
           "type": "string",
-          "description": "HTTPS URL, compressed archival data URI, or server-hosted /media/videos/* URL.",
+          "description": "HTTPS URL, compressed data URI, firestore-video:// reference, or static /videos/* path.",
           "minLength": 1,
           "maxLength": 450000
         },
@@ -459,7 +459,7 @@
         },
         "mediaUrl": {
           "type": "string",
-          "description": "HTTPS URL, archival data URI, or static video path for the cover background.",
+          "description": "HTTPS URL, archival data URI, firestore-video:// reference, or static video path for the cover background.",
           "minLength": 1,
           "maxLength": 450000
         },
@@ -532,6 +532,44 @@
         }
       },
       "required": ["salt", "hash", "algorithm", "iterations", "updatedBy", "updatedAt"]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Ordered base64-encoded binary chunk of an uploaded archival video file stored in Firestore subcollections.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "number",
+          "description": "Zero-based chunk sequence index (0..1999)."
+        },
+        "totalChunks": {
+          "type": "number",
+          "description": "Total number of chunks in the uploaded video (1..2000)."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Video MIME type.",
+          "enum": ["video/mp4", "video/webm", "video/quicktime", "video/x-m4v"]
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded binary chunk payload.",
+          "minLength": 1,
+          "maxLength": 500000
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the administrator who uploaded this video chunk.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was uploaded."
+        }
+      },
+      "required": ["index", "totalChunks", "mimeType", "data", "createdBy", "createdAt"]
     }
   },
   "firestore": {
@@ -546,6 +584,10 @@
     "/photographs/{photoId}": {
       "schema": { "$ref": "#/entities/Photograph" },
       "description": "Archival photographs and videos. Publicly readable only when isApproved is true, isPublished is true, and albumIsPrivate is false; all mutations and unpublished reads restricted to verified administrators."
+    },
+    "/photographs/{photoId}/media_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Video file binary chunks for uploaded archival videos; publicly readable only when the parent photograph is approved, published, and non-private."
     },
     "/requests/{requestId}": {
       "schema": { "$ref": "#/entities/CorrectionRequest" },
@@ -562,6 +604,10 @@
     "/site_settings/{settingId}": {
       "schema": { "$ref": "#/entities/CoverPageSettings" },
       "description": "Publicly readable homepage cover configuration (ID 'cover') and admin-only second-layer passcode lock (ID 'admin_lock'); all writes restricted strictly to verified administrators."
+    },
+    "/site_settings/{settingId}/media_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Video file binary chunks for uploaded homepage cover videos (under 'cover'); publicly readable and admin-writable."
     }
   }
 }

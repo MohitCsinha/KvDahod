@@ -51,9 +51,14 @@ export interface Photograph {
 }
 
 export function inferMediaTypeFromUrl(url: string): MediaType {
-  const clean = url.trim().toLowerCase().split('?')[0].split('#')[0];
+  const lower = url.trim().toLowerCase();
+  if (lower.startsWith('data:video/') || lower.startsWith('firestore-video://')) {
+    return 'video';
+  }
+  const clean = lower.split('?')[0].split('#')[0];
   if (
     clean.startsWith('/media/videos/') ||
+    clean.startsWith('/videos/') ||
     clean.endsWith('.mp4') ||
     clean.endsWith('.webm') ||
     clean.endsWith('.mov') ||

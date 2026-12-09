@@ -1,6 +1,7 @@
 import { Camera, Film, Play } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isVideoMedia, Photograph } from '../types/archive';
+import { useResolvedMediaUrl } from '../utils/videoMedia';
 
 interface ArchivalMediaProps {
   photo: Photograph;
@@ -21,6 +22,11 @@ export function ArchivalMedia({
 }: ArchivalMediaProps) {
   const [failed, setFailed] = useState(false);
   const isVideo = isVideoMedia(photo);
+  const {
+    resolvedUrl,
+    resolving,
+    error: resolutionError,
+  } = useResolvedMediaUrl(photo.imageUrl);
 
   useEffect(() => {
     setFailed(false);
@@ -34,12 +40,27 @@ export function ArchivalMedia({
       : 'aspect-[4/3]'
     : 'h-full';
 
-  if (photo.imageUrl && !failed) {
+  if (photo.imageUrl && !failed && !resolutionError) {
     if (isVideo) {
+      if (resolving || !resolvedUrl) {
+        return (
+          <div
+            className={`relative flex w-full flex-col items-center justify-center overflow-hidden bg-[#0E0D0B] p-4 text-center ${
+              naturalAspect ? fallbackAspectClass : 'h-full'
+            } ${className}`}
+          >
+            <Film className="mb-2 h-6 w-6 animate-pulse text-[#D4A359]/80" strokeWidth={1.5} />
+            <p className="font-mono text-[10px] tracking-[0.14em] text-[#A89F91] uppercase">
+              {mode === 'player' ? 'Loading video stream...' : 'Loading clip...'}
+            </p>
+          </div>
+        );
+      }
+
       if (mode === 'player') {
         return (
           <video
-            src={photo.imageUrl}
+            src={resolvedUrl}
             controls
             playsInline
             preload="metadata"
@@ -56,7 +77,7 @@ export function ArchivalMedia({
           }`}
         >
           <video
-            src={photo.imageUrl}
+            src={resolvedUrl}
             muted
             playsInline
             preload="metadata"
@@ -73,7 +94,7 @@ export function ArchivalMedia({
 
     return (
       <img
-        src={photo.imageUrl}
+        src={resolvedUrl || photo.imageUrl}
         alt={`${photo.title} — ${photo.caption}`}
         loading={imgLoading}
         decoding="async"

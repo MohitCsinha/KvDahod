@@ -101,6 +101,8 @@ service cloud.firestore {
         && (
           data.imageUrl.matches('^https://.*') ||
           data.imageUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*') ||
+          data.imageUrl.matches('^data:video/(mp4|webm|quicktime|x-m4v);base64,.*') ||
+          data.imageUrl.matches('^firestore-video://photographs/[a-zA-Z0-9_-]+\\?ext=(mp4|webm|mov|m4v)$') ||
           data.imageUrl.matches('^/media/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$') ||
           data.imageUrl.matches('^/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$')
         )
@@ -115,6 +117,18 @@ service cloud.firestore {
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaChunk(data) {
+      return data.keys().hasAll(['index', 'totalChunks', 'mimeType', 'data', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['index', 'totalChunks', 'mimeType', 'data', 'createdBy', 'createdAt'])
+        && data.index is int && data.index >= 0 && data.index < 2000
+        && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 2000
+        && data.index < data.totalChunks
+        && data.mimeType in ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-m4v']
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 500000
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp;
     }
 
     function isValidRequest(data) {
@@ -184,6 +198,9 @@ service cloud.firestore {
         && (
           data.mediaUrl.matches('^https://.*') ||
           data.mediaUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*') ||
+          data.mediaUrl.matches('^data:video/(mp4|webm|quicktime|x-m4v);base64,.*') ||
+          data.mediaUrl.matches('^firestore-video://site_settings/cover\\?ext=(mp4|webm|mov|m4v)$') ||
+          data.mediaUrl.matches('^firestore-video://photographs/[a-zA-Z0-9_-]+\\?ext=(mp4|webm|mov|m4v)$') ||
           data.mediaUrl.matches('^/media/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$') ||
           data.mediaUrl.matches('^/videos/[a-zA-Z0-9_-]+\\.(mp4|webm|mov|m4v)$')
         )
@@ -267,10 +284,9 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(albumId) && isAdmin();
     }
 
-    // Photographs:
+    // Photographs & Videos:
     // - Public read ONLY when approved, published, and parent album is non-private
     // - Signed-in viewers can read their own uploaded submissions
-    // - Viewers can upload (create) ONLY as unapproved & unpublished into public albums
     // - Admins have full read, approve/publish/edit, and delete rights
     match /photographs/{photoId} {
       allow get: if isValidId(photoId) && (
@@ -329,6 +345,36 @@ service cloud.firestore {
         isAdmin()
         || (isVerifiedUser() && existing().createdBy == request.auth.uid && existing().isApproved == false && existing().isPublished == false)
       );
+
+      // Uploaded video chunks inherit parent photograph visibility
+      match /media_chunks/{chunkId} {
+        allow get: if isValidId(photoId) && isValidId(chunkId) && (
+          isAdmin() || (
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.isApproved == true &&
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.isPublished == true &&
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.albumIsPrivate == false
+          )
+        );
+        allow list: if isValidId(photoId) && (
+          isAdmin() || (
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.isApproved == true &&
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.isPublished == true &&
+            get(/databases/$(database)/documents/photographs/$(photoId)).data.albumIsPrivate == false
+          )
+        );
+
+        allow create: if isVerifiedUser()
+          && isValidId(photoId)
+          && isValidId(chunkId)
+          && isValidMediaChunk(incoming())
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && isAdmin()
+          && exists(/databases/$(database)/documents/photographs/$(photoId));
+
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(photoId) && isValidId(chunkId) && isAdmin();
+      }
     }
 
     // Correction & removal requests: public validated create (status 'open'); PII reads & updates strictly admin
@@ -455,6 +501,28 @@ service cloud.firestore {
         && isValidId(settingId)
         && (settingId == 'cover' || settingId == 'admin_lock')
         && isAdmin();
+
+      // Uploaded cover video chunks under site_settings/cover
+      match /media_chunks/{chunkId} {
+        allow get: if isValidId(settingId) && isValidId(chunkId) && settingId == 'cover';
+        allow list: if isValidId(settingId) && settingId == 'cover';
+
+        allow create: if isVerifiedUser()
+          && isValidId(settingId)
+          && isValidId(chunkId)
+          && settingId == 'cover'
+          && isValidMediaChunk(incoming())
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && isAdmin();
+
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(settingId)
+          && isValidId(chunkId)
+          && settingId == 'cover'
+          && isAdmin();
+      }
     }
   }
 }
