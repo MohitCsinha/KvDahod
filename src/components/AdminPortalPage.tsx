@@ -46,6 +46,7 @@ import {
 } from '../types/archive';
 import { compressImageFileForFirestore } from '../utils/imageCompression';
 import {
+  estimateChunkedVideoWriteUnits,
   InspectedVideoFile,
   inspectVideoFile,
   isVideoFileCandidate,
@@ -2188,6 +2189,16 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                                 playsInline
                                 className="h-28 w-48 rounded-sm border border-[rgba(244,239,230,0.14)] bg-black object-cover"
                               />
+                              <p className="font-mono text-[10px] text-[#A89F91]">
+                                Est. Firestore usage: ~
+                                {estimateChunkedVideoWriteUnits(
+                                  pendingVideoFile.sizeBytes
+                                ).toLocaleString()}{' '}
+                                / 40,000 daily write units.
+                                {pendingVideoFile.sizeBytes > 4_000_000
+                                  ? ' Tip: Paste an HTTPS video URL instead to use only 1 write unit.'
+                                  : ''}
+                              </p>
                             </div>
                           )}
                           {!compressedDataUrl &&
@@ -2546,8 +2557,22 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                           <p className="font-mono text-[11px] tracking-[0.14em] text-[#D4A359] uppercase">
                             Queued Archive Items ({bulkQueue.length})
                           </p>
-                          <p className="text-[11px] text-[#A89F91]">
-                            Titles automatically match "{selectedBulkCategoryName || 'Category'}".
+                          <p className="font-mono text-[11px] text-[#A89F91]">
+                            Est. ~
+                            {bulkQueue
+                              .reduce((sum, q) => {
+                                if (q.videoFile && !q.videoFile.inlineDataUrl) {
+                                  return (
+                                    sum +
+                                    estimateChunkedVideoWriteUnits(q.videoFile.sizeBytes)
+                                  );
+                                }
+                                return (
+                                  sum + Math.max(1, Math.ceil(q.imageUrl.length / 1024))
+                                );
+                              }, 0)
+                              .toLocaleString()}{' '}
+                            write units · Titles match "{selectedBulkCategoryName || 'Category'}"
                           </p>
                         </div>
 

@@ -116,7 +116,7 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
-  if (isQuotaExceededError(error)) {
+  if (isQuotaExceededError(error) || isWriteTimeoutError(error)) {
     throw new Error(formatUserFriendlyFirestoreError(error));
   }
   const errInfo = buildFirestoreErrorInfo(error, operationType, path);
@@ -144,7 +144,17 @@ export function isQuotaExceededError(error: unknown): boolean {
   return (
     lower.includes('quota exceeded') ||
     lower.includes('resource-exhausted') ||
-    lower.includes('free daily')
+    lower.includes('free daily') ||
+    lower.includes('daily free-tier quota exceeded')
+  );
+}
+
+export function isWriteTimeoutError(error: unknown): boolean {
+  const lower = extractRawErrorMessage(error).toLowerCase();
+  return (
+    lower.includes('timed out after') ||
+    lower.includes('write quota is full') ||
+    lower.includes('write stalled')
   );
 }
 
@@ -160,6 +170,12 @@ export function formatUserFriendlyFirestoreError(
       return 'Live archive synchronization is temporarily paused while daily database limits reset. Previously saved photographs remain viewable, or try again later.';
     }
     return `Firestore daily free-tier quota exceeded (40k write units / 50k read units per day). Quota resets at midnight Pacific. View details or upgrade at ${FIRESTORE_UPGRADE_URL}`;
+  }
+  if (isWriteTimeoutError(error)) {
+    if (scope === 'public') {
+      return 'Live archive synchronization timed out. Please try again in a moment.';
+    }
+    return `${message} Note: Uploading large direct videos consumes ~1,370 write units per MB of the 40,000 daily free-tier Firestore write limit (resets at midnight Pacific). Use HTTPS video URLs for large clips or upgrade at ${FIRESTORE_UPGRADE_URL}`;
   }
   if (lower.includes('the client is offline') || lower.includes('unavailable')) {
     return 'Unable to reach the archive database right now. Please check your internet connection and try again.';

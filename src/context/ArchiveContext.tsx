@@ -43,6 +43,7 @@ import {
   handleFirestoreError,
   isAuthorizedAdminEmail,
   isQuotaExceededError,
+  isWriteTimeoutError,
   mapFirebaseUser,
   OperationType,
   testConnection,
@@ -1858,6 +1859,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     );
     const cameraSpecs = input.cameraSpecs.trim().slice(0, 140);
 
+    const needsChunkedVideo = Boolean(input.videoFile && !input.videoFile.inlineDataUrl);
+
     try {
       onStatus?.('Saving record to database...');
       try {
@@ -1875,8 +1878,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
             capturedDate,
             photographer,
             cameraSpecs,
-            isApproved: Boolean(input.isApproved),
-            isPublished: Boolean(input.isPublished),
+            isApproved: needsChunkedVideo ? false : Boolean(input.isApproved),
+            isPublished: needsChunkedVideo ? false : Boolean(input.isPublished),
             downloadPermitted: Boolean(input.downloadPermitted),
             createdBy: user.uid,
             createdAt: serverTimestamp(),
@@ -1889,7 +1892,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.CREATE, `photographs/${id}`);
       }
 
-      if (input.videoFile && !input.videoFile.inlineDataUrl) {
+      if (needsChunkedVideo && input.videoFile) {
         try {
           await uploadVideoChunksToFirestore(
             'photographs',
@@ -1901,9 +1904,21 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
               onStatus?.(`Uploading video chunk ${done} of ${totalChunks}...`);
             }
           );
+          if (input.isApproved || input.isPublished) {
+            onStatus?.('Finalizing video visibility...');
+            await withFirestoreWriteTimeout(
+              updateDoc(doc(db, 'photographs', id), {
+                isApproved: Boolean(input.isApproved),
+                isPublished: Boolean(input.isPublished),
+                updatedAt: serverTimestamp(),
+              }),
+              15000,
+              'Finalize video visibility'
+            );
+          }
         } catch (chunkErr) {
-          if (!isQuotaExceededError(chunkErr)) {
-            await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
+          if (!isQuotaExceededError(chunkErr) && !isWriteTimeoutError(chunkErr)) {
+            await deleteMediaChunksFromFirestore('photographs', id, true).catch(() => {});
             await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
           }
           throw chunkErr;
@@ -2130,9 +2145,14 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         });
 
         try {
+          const initialPayload = buildFirestorePayload(current);
           try {
             await withFirestoreWriteTimeout(
-              setDoc(doc(db, 'photographs', current.id), buildFirestorePayload(current)),
+              setDoc(doc(db, 'photographs', current.id), {
+                ...initialPayload,
+                isApproved: false,
+                isPublished: false,
+              }),
               15000,
               `Save video record (${current.accessionNo})`
             );
@@ -2156,9 +2176,20 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
               },
               shouldAbort
             );
+            if (current.item.isApproved || current.item.isPublished) {
+              await withFirestoreWriteTimeout(
+                updateDoc(doc(db, 'photographs', current.id), {
+                  isApproved: Boolean(current.item.isApproved),
+                  isPublished: Boolean(current.item.isPublished),
+                  updatedAt: serverTimestamp(),
+                }),
+                15000,
+                `Publish video (${current.accessionNo})`
+              );
+            }
           } catch (chunkErr) {
-            if (!isQuotaExceededError(chunkErr)) {
-              await deleteMediaChunksFromFirestore('photographs', current.id).catch(() => {});
+            if (!isQuotaExceededError(chunkErr) && !isWriteTimeoutError(chunkErr)) {
+              await deleteMediaChunksFromFirestore('photographs', current.id, true).catch(() => {});
               await deleteDoc(doc(db, 'photographs', current.id)).catch(() => {});
             }
             throw chunkErr;
@@ -2179,7 +2210,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           idx += 1;
           if (
             isQuotaExceededError(error) ||
-            msg.toLowerCase().includes('timed out') ||
+            isWriteTimeoutError(error) ||
             shouldAbort?.()
           ) {
             failRemaining(idx, msg);

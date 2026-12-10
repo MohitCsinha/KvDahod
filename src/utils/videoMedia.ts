@@ -32,6 +32,13 @@ export const INLINE_VIDEO_MAX_BYTES = 320 * 1024; // 320 KB fits directly inside
 export const VIDEO_CHUNK_BINARY_SIZE = 360 * 1024; // ~480 KB base64 (< 500 KB rule limit)
 export const MAX_VIDEO_CHUNKS = 2000;
 
+export function estimateChunkedVideoWriteUnits(sizeBytes: number): number {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return 1;
+  const approxBase64Bytes = Math.ceil((sizeBytes * 4) / 3);
+  const chunkCount = Math.max(1, Math.ceil(sizeBytes / VIDEO_CHUNK_BINARY_SIZE));
+  return Math.max(1, Math.ceil(approxBase64Bytes / 1024) + chunkCount);
+}
+
 export type SupportedVideoMime =
   | 'video/mp4'
   | 'video/webm'
@@ -239,7 +246,8 @@ export async function uploadVideoChunksToFirestore(
   }
 
   onProgress?.(0, totalChunks);
-  const BATCH_SIZE = 3;
+  // Commit 1 chunk (~480 KB) per RPC so writes complete fast without multi-megabyte batch stalls
+  const BATCH_SIZE = 1;
 
   for (let start = 0; start < totalChunks; start += BATCH_SIZE) {
     if (shouldAbort?.()) {
@@ -267,7 +275,7 @@ export async function uploadVideoChunksToFirestore(
     try {
       await withFirestoreWriteTimeout(
         batch.commit(),
-        25000,
+        30000,
         `Video chunk upload (${end}/${totalChunks})`
       );
     } catch (error) {
@@ -283,7 +291,8 @@ export async function uploadVideoChunksToFirestore(
 
 export async function deleteMediaChunksFromFirestore(
   collectionPath: 'photographs' | 'site_settings',
-  docId: string
+  docId: string,
+  silent = false
 ): Promise<void> {
   const chunksPath = `${collectionPath}/${docId}/media_chunks`;
   const PAGE_SIZE = 200;
@@ -295,6 +304,7 @@ export async function deleteMediaChunksFromFirestore(
         query(collection(db, collectionPath, docId, 'media_chunks'), limit(PAGE_SIZE))
       );
     } catch (error) {
+      if (silent) return;
       handleFirestoreError(error, OperationType.LIST, chunksPath);
     }
     if (snap.empty) return;
@@ -306,6 +316,7 @@ export async function deleteMediaChunksFromFirestore(
     try {
       await withFirestoreWriteTimeout(batch.commit(), 15000, 'Delete video chunks');
     } catch (error) {
+      if (silent) return;
       handleFirestoreError(error, OperationType.DELETE, chunksPath);
     }
 
