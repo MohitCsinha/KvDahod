@@ -2,14 +2,12 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
-  ExternalLink,
   FolderOpen,
   RefreshCw,
   Shield,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useArchive } from '../context/ArchiveContext';
-import { FIRESTORE_UPGRADE_URL } from '../firebase';
 import { Album, Photograph } from '../types/archive';
 import { ArchivalMedia } from './ArchivalMedia';
 import { WaterfallGalleryGrid } from './WaterfallGalleryGrid';
@@ -176,11 +174,31 @@ export function AlbumsPage({
           ))}
         </div>
 
-        {dbError ? (
+        {dbError && albums.length > 0 && (
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-amber-500/35 bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-secondary)]">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                Showing saved school event albums while live Firebase sync is paused
+                due to daily quota.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={retryConnection}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-[var(--border-hairline)] px-3 py-1 font-mono text-[11px] text-[var(--accent-gold)] uppercase hover:border-[#D4A359]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>Retry Sync</span>
+            </button>
+          </div>
+        )}
+
+        {dbError && albums.length === 0 ? (
           <div className="mt-12 rounded-sm border border-amber-500/40 bg-[var(--bg-surface)] px-6 py-14 text-center">
             <AlertTriangle className="mx-auto h-7 w-7 text-amber-400" />
             <p className="mt-4 font-serif text-2xl text-[var(--text-primary)]">
-              Archive Database Unavailable
+              Archive Temporarily Unavailable
             </p>
             <p className="mx-auto mt-2 max-w-lg text-sm text-[var(--text-secondary)]">
               {dbError}
@@ -194,18 +212,9 @@ export function AlbumsPage({
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Retry Connection</span>
               </button>
-              <a
-                href={FIRESTORE_UPGRADE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 rounded-sm border border-[var(--border-hairline)] px-5 py-2.5 text-xs font-medium text-[var(--text-primary)] hover:border-[#D4A359] hover:text-[#D4A359]"
-              >
-                <span>Open Firebase Console</span>
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
             </div>
           </div>
-        ) : isLoading ? (
+        ) : isLoading && albums.length === 0 ? (
           <div className="mt-10 grid grid-cols-1 gap-10 md:grid-cols-2">
             {Array.from({ length: 4 }).map((_, idx) => (
               <div

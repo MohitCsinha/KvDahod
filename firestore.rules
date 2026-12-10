@@ -220,6 +220,13 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidArchiveOpensMetric(data) {
+      return data.keys().hasAll(['openCount', 'updatedAt'])
+        && data.keys().hasOnly(['openCount', 'updatedAt'])
+        && data.openCount is int && data.openCount >= 1
+        && data.updatedAt is timestamp;
+    }
+
     // ---------------------------------------------------------
     // Collection Rules
     // ---------------------------------------------------------
@@ -286,7 +293,6 @@ service cloud.firestore {
 
     // Photographs & Videos:
     // - Public read ONLY when approved, published, and parent album is non-private
-    // - Signed-in viewers can read their own uploaded submissions
     // - Admins have full read, approve/publish/edit, and delete rights
     match /photographs/{photoId} {
       allow get: if isValidId(photoId) && (
@@ -424,16 +430,10 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(adminId) && isAdmin();
     }
 
-    // Authorized Viewers registry (admin-managed; verified viewers may read only their own entry)
+    // Legacy Authorized Viewers registry: admin-only access
     match /authorized_viewers/{viewerId} {
-      allow get: if isValidId(viewerId) && (
-        isAdmin() ||
-        (isVerifiedUser() && existing().email == request.auth.token.email)
-      );
-      allow list: if isAdmin() || (
-        isVerifiedUser() &&
-        resource.data.email == request.auth.token.email
-      );
+      allow get: if isValidId(viewerId) && isAdmin();
+      allow list: if isAdmin();
 
       allow create: if isVerifiedUser()
         && isValidId(viewerId)
@@ -523,6 +523,27 @@ service cloud.firestore {
           && settingId == 'cover'
           && isAdmin();
       }
+    }
+
+    // Public Archive Open Counter (aggregate non-PII counter, strictly monotonic +1)
+    match /site_metrics/{metricId} {
+      allow get: if isValidId(metricId) && metricId == 'archive_opens';
+      allow list: if false;
+
+      allow create: if isValidId(metricId)
+        && metricId == 'archive_opens'
+        && isValidArchiveOpensMetric(incoming())
+        && incoming().openCount == 1
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(metricId)
+        && metricId == 'archive_opens'
+        && isValidArchiveOpensMetric(incoming())
+        && incoming().openCount == existing().openCount + 1
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['openCount', 'updatedAt']);
+
+      allow delete: if false;
     }
   }
 }

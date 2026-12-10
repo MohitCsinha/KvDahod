@@ -5,9 +5,7 @@ import {
   ChevronRight,
   Download,
   Lock,
-  LogIn,
   Share2,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -61,15 +59,7 @@ export function PhotoViewerModal({
   onJumpToAlbum,
   onRequestAction,
 }: PhotoViewerModalProps) {
-  const {
-    user,
-    isAuthorizedViewer,
-    authError,
-    signInWithGoogle,
-    signOutUser,
-    getAlbumById,
-    getCategoryById,
-  } = useArchive();
+  const { getAlbumById, getCategoryById } = useArchive();
   const [downloadNotice, setDownloadNotice] = useState(false);
   const [shareNotice, setShareNotice] = useState<'idle' | 'copied' | 'shared'>('idle');
   const [shareError, setShareError] = useState('');
@@ -113,7 +103,7 @@ export function PhotoViewerModal({
   };
 
   const handleShare = async () => {
-    if (!isAuthorizedViewer || photo.albumIsPrivate) return;
+    if (photo.albumIsPrivate) return;
     setShareError('');
     const shareUrl = `${window.location.origin}/?media=${encodeURIComponent(photo.id)}`;
     try {
@@ -140,7 +130,7 @@ export function PhotoViewerModal({
   };
 
   const handleDownload = async () => {
-    if (!isAuthorizedViewer || !photo.downloadPermitted || !photo.imageUrl) return;
+    if (!photo.downloadPermitted || !photo.imageUrl) return;
     const ext = inferDownloadExtension(photo.imageUrl, isVideo);
 
     try {
@@ -290,158 +280,92 @@ export function PhotoViewerModal({
               </div>
             </dl>
 
-            {/* Share & Download Gate */}
+            {/* Share & Download Actions (No viewer sign-in required) */}
             <div className="mt-6 space-y-4 rounded-sm border border-[rgba(244,239,230,0.12)] bg-[#181513] p-5">
-              {!isAuthorizedViewer ? (
-                <div className="space-y-3.5">
-                  <div className="flex items-start gap-2.5">
-                    <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#D4A359]" />
-                    <div>
-                      <p className="text-xs font-semibold text-[#F4EFE6]">
-                        Authorized Viewers Only · Share &amp; Download
-                      </p>
-                      {!user ? (
-                        <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
-                          Sign in with an authorized Google account to share direct
-                          archive links or download permitted media.
-                        </p>
-                      ) : (
-                        <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
-                          Signed in as{' '}
-                          <span className="font-mono text-[#F4EFE6]">
-                            {user.email}
-                          </span>
-                          . This account is view-only until authorized in the archive
-                          viewer registry.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  {!user ? (
-                    <button
-                      type="button"
-                      onClick={() => void signInWithGoogle()}
-                      className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-sm bg-[#D4A359] px-4 py-2.5 text-xs font-semibold text-[#0B0A09] transition-colors hover:bg-[#E2B46A]"
-                    >
-                      <LogIn className="h-4 w-4" />
-                      <span>Viewer Sign In with Google</span>
-                    </button>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <button
-                        type="button"
-                        onClick={() => onRequestAction(photo.id, 'download_permission')}
-                        className="inline-flex cursor-pointer items-center justify-center rounded-sm bg-[#D4A359] px-3 py-2 text-xs font-semibold text-[#0B0A09] transition-colors hover:bg-[#E2B46A]"
-                      >
-                        Request Viewer Access
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void signOutUser()}
-                        className="inline-flex cursor-pointer items-center justify-center rounded-sm border border-[rgba(244,239,230,0.18)] px-3 py-2 text-xs font-medium text-[#F4EFE6] transition-colors hover:border-[#D4A359]"
-                      >
-                        Switch Account
-                      </button>
-                    </div>
-                  )}
-
-                  {authError && (
-                    <p className="text-xs text-amber-400">{authError}</p>
-                  )}
-                </div>
-              ) : (
-                <>
-                  {/* Authorized Viewer Badge & Share */}
-                  <div>
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[#D4A359]">
-                      <ShieldCheck className="h-4 w-4 shrink-0" />
-                      <span>Authorized Viewer Access</span>
-                    </div>
-
-                    {photo.albumIsPrivate ? (
-                      <p className="mt-2 text-xs leading-relaxed text-[#A89F91]">
-                        This item belongs to a private album and cannot be shared
-                        via a public link.
-                      </p>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleShare()}
-                        className="mt-3 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-sm border border-[rgba(244,239,230,0.2)] bg-[#110F0E] px-4 py-2.5 text-xs font-semibold text-[#F4EFE6] transition-colors hover:border-[#D4A359] hover:text-[#D4A359]"
-                      >
-                        {shareNotice !== 'idle' ? (
-                          <>
-                            <Check className="h-4 w-4 text-[#D4A359]" />
-                            <span>
-                              {shareNotice === 'shared' ? 'Shared' : 'Link Copied'}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Share2 className="h-4 w-4" />
-                            <span>{isVideo ? 'Share Video' : 'Share Photograph'}</span>
-                          </>
-                        )}
-                      </button>
-                    )}
-
-                    {shareError && (
-                      <p className="mt-2 text-xs text-amber-400">{shareError}</p>
-                    )}
-                  </div>
-
-                  {/* Download Section (respects per-item downloadPermitted) */}
-                  <div className="border-t border-[rgba(244,239,230,0.08)] pt-4">
-                    {photo.downloadPermitted ? (
+              <div>
+                {photo.albumIsPrivate ? (
+                  <p className="text-xs leading-relaxed text-[#A89F91]">
+                    This item belongs to a private album and cannot be shared via a
+                    public link.
+                  </p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleShare()}
+                    className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-sm border border-[rgba(244,239,230,0.2)] bg-[#110F0E] px-4 py-2.5 text-xs font-semibold text-[#F4EFE6] transition-colors hover:border-[#D4A359] hover:text-[#D4A359]"
+                  >
+                    {shareNotice !== 'idle' ? (
                       <>
-                        <div className="flex items-start gap-2.5">
-                          <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#D4A359]" />
-                          <div>
-                            <p className="text-xs font-semibold text-[#F4EFE6]">
-                              Download Permitted · Archival Copy
-                            </p>
-                            <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
-                              Contributor consent allows downloading this plate for
-                              personal and alumni keepsakes.
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleDownload()}
-                          className="mt-3 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-sm bg-[#D4A359] px-4 py-2.5 text-xs font-semibold text-[#0B0A09] transition-colors hover:bg-[#E2B46A]"
-                        >
-                          {downloadNotice ? (
-                            <>
-                              <Check className="h-4 w-4" />
-                              <span>Download Started</span>
-                            </>
-                          ) : (
-                            <>
-                              <Download className="h-4 w-4" />
-                              <span>{isVideo ? 'Download Video' : 'Download Photograph'}</span>
-                            </>
-                          )}
-                        </button>
+                        <Check className="h-4 w-4 text-[#D4A359]" />
+                        <span>
+                          {shareNotice === 'shared' ? 'Shared' : 'Link Copied'}
+                        </span>
                       </>
                     ) : (
-                      <div className="flex items-start gap-2.5">
-                        <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#A89F91]" />
-                        <div>
-                          <p className="text-xs font-semibold text-[#F4EFE6]">
-                            View Only · Protected by Contributor Privacy
-                          </p>
-                          <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
-                            Direct downloads are disabled for this frame to respect
-                            subject and photographer privacy.
-                          </p>
-                        </div>
-                      </div>
+                      <>
+                        <Share2 className="h-4 w-4" />
+                        <span>{isVideo ? 'Share Video' : 'Share Photograph'}</span>
+                      </>
                     )}
+                  </button>
+                )}
+
+                {shareError && (
+                  <p className="mt-2 text-xs text-amber-400">{shareError}</p>
+                )}
+              </div>
+
+              {/* Download Section (respects per-item downloadPermitted) */}
+              <div className="border-t border-[rgba(244,239,230,0.08)] pt-4">
+                {photo.downloadPermitted ? (
+                  <>
+                    <div className="flex items-start gap-2.5">
+                      <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#D4A359]" />
+                      <div>
+                        <p className="text-xs font-semibold text-[#F4EFE6]">
+                          Download Permitted · Archival Copy
+                        </p>
+                        <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
+                          Contributor consent allows downloading this plate for personal
+                          and alumni keepsakes.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownload()}
+                      className="mt-3 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-sm bg-[#D4A359] px-4 py-2.5 text-xs font-semibold text-[#0B0A09] transition-colors hover:bg-[#E2B46A]"
+                    >
+                      {downloadNotice ? (
+                        <>
+                          <Check className="h-4 w-4" />
+                          <span>Download Started</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-4 w-4" />
+                          <span>
+                            {isVideo ? 'Download Video' : 'Download Photograph'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                ) : (
+                  <div className="flex items-start gap-2.5">
+                    <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#A89F91]" />
+                    <div>
+                      <p className="text-xs font-semibold text-[#F4EFE6]">
+                        View Only · Protected by Contributor Privacy
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed text-[#A89F91]">
+                        Direct downloads are disabled for this frame to respect subject
+                        and photographer privacy.
+                      </p>
+                    </div>
                   </div>
-                </>
-              )}
+                )}
+              </div>
             </div>
           </div>
 

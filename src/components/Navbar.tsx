@@ -1,4 +1,4 @@
-import { LogIn, LogOut, Menu, Moon, Shield, ShieldCheck, Sun, X } from 'lucide-react';
+import { Eye, LogOut, Menu, Moon, Shield, Sun, X } from 'lucide-react';
 import { useState } from 'react';
 import { useArchive } from '../context/ArchiveContext';
 import { PageRoute } from '../types/archive';
@@ -25,8 +25,7 @@ export function Navbar({
   onToggleTheme,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { authReady, user, isAdmin, isAuthorizedViewer, signInWithGoogle, signOutUser } =
-    useArchive();
+  const { authReady, user, isAdmin, archiveOpenCount, signOutUser } = useArchive();
 
   const handleSelect = (page: PageRoute) => {
     setMobileOpen(false);
@@ -35,11 +34,25 @@ export function Navbar({
 
   return (
     <header className="relative z-40 bg-[var(--bg-canvas)]">
-      {/* Top Announcement Strip */}
-      <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 text-center">
-        <p className="font-mono text-[11px] tracking-[0.04em] text-[var(--accent-gold)]">
-          Annual Day 2026 &amp; Annual Sports Meet frames are now open for archival review.
-        </p>
+      {/* Top Announcement Strip + Visitor Open Count */}
+      <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-x-6 gap-y-1 lg:px-8">
+          <p className="font-mono text-[11px] tracking-[0.04em] text-[var(--accent-gold)]">
+            Annual Day 2026 &amp; Annual Sports Meet frames are now open for archival review.
+          </p>
+          <p
+            aria-label={`Archive opened ${archiveOpenCount.toLocaleString()} times`}
+            className="inline-flex items-center gap-1.5 font-mono text-[11px] tracking-[0.08em] text-[var(--text-secondary)] uppercase tabular-nums"
+          >
+            <Eye className="h-3.5 w-3.5 text-[var(--accent-gold)]" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold text-[var(--text-primary)]">
+                {archiveOpenCount.toLocaleString()}
+              </strong>{' '}
+              Opens
+            </span>
+          </p>
+        </div>
       </div>
 
       {/* Main Navigation Row */}
@@ -59,7 +72,7 @@ export function Navbar({
             </span>
           </button>
 
-          {/* Right-Aligned Nav Links + Viewer Auth + Theme Toggle */}
+          {/* Right-Aligned Nav Links + Admin Quick Controls (when signed in) + Theme Toggle */}
           <div className="hidden items-center gap-6 md:flex">
             <nav aria-label="Primary navigation" className="flex items-center gap-6">
               {NAV_ITEMS.map((item) => {
@@ -89,44 +102,20 @@ export function Navbar({
             </nav>
 
             <div className="flex items-center gap-2.5 shrink-0">
-              {authReady && !user && (
-                <button
-                  type="button"
-                  onClick={() => void signInWithGoogle()}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border border-[var(--border-hairline)] px-3 font-mono text-[10px] tracking-[0.12em] text-[var(--text-secondary)] uppercase transition-colors duration-150 hover:border-[var(--accent-gold)] hover:text-[var(--text-primary)]"
-                >
-                  <LogIn className="h-3.5 w-3.5" />
-                  <span>Viewer Sign In</span>
-                </button>
-              )}
-
-              {authReady && user && (
+              {authReady && user && isAdmin && (
                 <div className="flex items-center gap-2 shrink-0">
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => handleSelect('admin')}
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border border-[#D4A359]/55 bg-[#D4A359]/12 px-2.5 font-mono text-[10px] font-semibold tracking-[0.12em] text-[#D4A359] uppercase transition-colors duration-150 hover:bg-[#D4A359] hover:text-[#0B0A09]"
-                    >
-                      <Shield className="h-3.5 w-3.5" />
-                      <span>Admin</span>
-                    </button>
-                  )}
-                  <span
-                    title={user.email ?? 'Signed-in viewer'}
-                    className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border px-2.5 font-mono text-[10px] tracking-[0.1em] uppercase ${
-                      isAuthorizedViewer
-                        ? 'border-[var(--accent-gold)]/40 text-[var(--accent-gold)]'
-                        : 'border-[var(--border-hairline)] text-[var(--text-secondary)]'
-                    }`}
+                  <button
+                    type="button"
+                    onClick={() => handleSelect('admin')}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border border-[#D4A359]/55 bg-[#D4A359]/12 px-2.5 font-mono text-[10px] font-semibold tracking-[0.12em] text-[#D4A359] uppercase transition-colors duration-150 hover:bg-[#D4A359] hover:text-[#0B0A09]"
                   >
-                    {isAuthorizedViewer && <ShieldCheck className="h-3.5 w-3.5" />}
-                    <span>{isAuthorizedViewer ? 'Authorized Viewer' : 'View Only'}</span>
-                  </span>
+                    <Shield className="h-3.5 w-3.5" />
+                    <span>Admin</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => void signOutUser()}
-                    aria-label="Sign out viewer"
+                    aria-label="Sign out curator"
                     title="Sign out"
                     className="inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border border-[var(--border-hairline)] px-2.5 font-mono text-[10px] tracking-[0.12em] text-[var(--text-secondary)] uppercase transition-colors duration-150 hover:border-[var(--accent-gold)] hover:text-[var(--text-primary)]"
                   >
@@ -196,61 +185,32 @@ export function Navbar({
               );
             })}
 
-            {authReady && (
-              <div className="mt-2 border-t border-[var(--border-hairline)] pt-3">
-                {!user ? (
+            {authReady && user && isAdmin && (
+              <div className="mt-2 space-y-2 border-t border-[var(--border-hairline)] px-2 pt-3">
+                <button
+                  type="button"
+                  onClick={() => handleSelect('admin')}
+                  className="flex min-h-[40px] w-full cursor-pointer items-center justify-between rounded-sm border border-[#D4A359]/50 bg-[#D4A359]/12 px-3 font-mono text-xs font-semibold tracking-[0.14em] text-[#D4A359] uppercase"
+                >
+                  <span>Admin Portal</span>
+                  <Shield className="h-4 w-4" />
+                </button>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="truncate font-mono text-[10px] text-[var(--text-secondary)]">
+                    {user.email}
+                  </p>
                   <button
                     type="button"
                     onClick={() => {
                       setMobileOpen(false);
-                      void signInWithGoogle();
+                      void signOutUser();
                     }}
-                    className="flex min-h-[44px] w-full cursor-pointer items-center justify-between px-2 font-mono text-xs tracking-[0.14em] text-[var(--accent-gold)] uppercase"
+                    className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-sm border border-[var(--border-hairline)] px-3 font-mono text-[10px] text-[var(--text-primary)] uppercase"
                   >
-                    <span>Viewer Sign In</span>
-                    <LogIn className="h-4 w-4" />
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>Sign Out</span>
                   </button>
-                ) : (
-                  <div className="space-y-2 px-2 py-2">
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => handleSelect('admin')}
-                        className="flex min-h-[40px] w-full cursor-pointer items-center justify-between rounded-sm border border-[#D4A359]/50 bg-[#D4A359]/12 px-3 font-mono text-xs font-semibold tracking-[0.14em] text-[#D4A359] uppercase"
-                      >
-                        <span>Admin Portal</span>
-                        <Shield className="h-4 w-4" />
-                      </button>
-                    )}
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <p
-                          className={`font-mono text-[11px] uppercase ${
-                            isAuthorizedViewer
-                              ? 'text-[var(--accent-gold)]'
-                              : 'text-[var(--text-secondary)]'
-                          }`}
-                        >
-                          {isAuthorizedViewer ? 'Authorized Viewer' : 'View Only'}
-                        </p>
-                        <p className="truncate font-mono text-[10px] text-[var(--text-secondary)]">
-                          {user.email}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileOpen(false);
-                          void signOutUser();
-                        }}
-                        className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-sm border border-[var(--border-hairline)] px-3 font-mono text-[10px] text-[var(--text-primary)] uppercase"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>Sign Out</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
+                </div>
               </div>
             )}
           </div>

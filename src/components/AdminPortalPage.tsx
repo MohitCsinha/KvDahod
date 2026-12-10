@@ -25,9 +25,6 @@ import {
   ShieldCheck,
   Trash2,
   UploadCloud,
-  UserCheck,
-  Users,
-  UserX,
   X,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -88,7 +85,7 @@ interface AdminPortalPageProps {
   onExitToArchive: () => void;
 }
 
-type AdminTab = 'photographs' | 'albums' | 'categories' | 'cover' | 'viewers' | 'requests';
+type AdminTab = 'photographs' | 'albums' | 'categories' | 'cover' | 'requests';
 type PhotoFilter = 'all' | 'published' | 'hidden';
 
 export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
@@ -105,12 +102,12 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     unlockAdminPortal,
     changeAdminPassword,
     lockAdminPortal,
+    archiveOpenCount,
     categories,
     albums,
     allPhotographs,
     publicPhotographs,
     requests,
-    authorizedViewers,
     coverSettings,
     coverLoaded,
     dbError,
@@ -136,12 +133,22 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     bulkDeletePhotographs,
     toggleRequestStatus,
     deleteRequest,
-    addAuthorizedViewer,
-    toggleAuthorizedViewerActive,
-    deleteAuthorizedViewer,
     updateCoverSettings,
     resetCoverSettings,
   } = useArchive();
+
+  useEffect(() => {
+    if (authReady && isAdmin && user && !adminPortalUnlocked && adminPassMode === 'loading') {
+      void refreshAdminPortalStatus();
+    }
+  }, [
+    authReady,
+    isAdmin,
+    user,
+    adminPortalUnlocked,
+    adminPassMode,
+    refreshAdminPortalStatus,
+  ]);
 
   useEffect(() => {
     if (adminPortalUnlocked && isAdmin) {
@@ -167,6 +174,8 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   // Studio tabs & feedback
   const [activeTab, setActiveTab] = useState<AdminTab>('photographs');
   const [photoFilter, setPhotoFilter] = useState<PhotoFilter>('all');
+  const [photoAlbumFilter, setPhotoAlbumFilter] = useState<string>('all');
+  const [confirmAlbumDeleteId, setConfirmAlbumDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(
     null
@@ -207,11 +216,6 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   const [publishImmediately, setPublishImmediately] = useState(true);
   const [allowDownload, setAllowDownload] = useState(false);
 
-  // Authorized viewer management state
-  const [viewerName, setViewerName] = useState('');
-  const [viewerEmail, setViewerEmail] = useState('');
-  const [viewerRole, setViewerRole] = useState('Student');
-
   // Cover page settings state
   const [coverEyebrow, setCoverEyebrow] = useState(DEFAULT_COVER_SETTINGS.eyebrow);
   const [coverHeadline, setCoverHeadline] = useState(DEFAULT_COVER_SETTINGS.headline);
@@ -239,7 +243,13 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   const [bulkUrlList, setBulkUrlList] = useState('');
   const [bulkDragActive, setBulkDragActive] = useState(false);
   const [bulkCompressing, setBulkCompressing] = useState<{ done: number; total: number } | null>(null);
+  const [bulkPrepStopping, setBulkPrepStopping] = useState(false);
+  const [bulkQueueLimit, setBulkQueueLimit] = useState(40);
+  const [adminPhotosLimit, setAdminPhotosLimit] = useState(50);
   const [bulkUploading, setBulkUploading] = useState<BulkUploadProgress | null>(null);
+  const [bulkAbortRequested, setBulkAbortRequested] = useState(false);
+  const [singleUploadStatus, setSingleUploadStatus] = useState<string | null>(null);
+  const [coverUploadStatus, setCoverUploadStatus] = useState<string | null>(null);
 
   // Photographs selection & bulk actions state
   const [selectedPhotoIds, setSelectedPhotoIds] = useState<string[]>([]);
@@ -252,6 +262,8 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     label: string;
   } | null>(null);
 
+  const bulkPrepCancelRef = useRef(false);
+  const bulkCancelRef = useRef(false);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const registerObjectUrl = (url: string): string => {
     objectUrlsRef.current.add(url);
@@ -288,7 +300,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   };
 
   const { resolvedUrl: resolvedCoverMediaUrl, resolving: resolvingCoverPreview } =
-    useResolvedMediaUrl(coverMediaUrl);
+    useResolvedMediaUrl(activeTab === 'cover' ? coverMediaUrl : '');
 
   const selectedPhotoCategoryName = useMemo(
     () => categories.find((c) => c.id === photoCategoryId)?.name ?? '',
@@ -355,18 +367,59 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   }, [allPhotographs]);
 
   const filteredPhotographs = useMemo(() => {
-    if (photoFilter === 'published') {
-      return allPhotographs.filter(
-        (p) => p.isApproved && p.isPublished && !p.albumIsPrivate
-      );
+    return allPhotographs.filter((p) => {
+      if (photoAlbumFilter !== 'all' && p.albumId !== photoAlbumFilter) {
+        return false;
+      }
+      if (photoFilter === 'published') {
+        return p.isApproved && p.isPublished && !p.albumIsPrivate;
+      }
+      if (photoFilter === 'hidden') {
+        return !p.isApproved || !p.isPublished || p.albumIsPrivate;
+      }
+      return true;
+    });
+  }, [allPhotographs, photoFilter, photoAlbumFilter]);
+
+  const albumTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    albums.forEach((alb) => map.set(alb.id, alb.title));
+    return map;
+  }, [albums]);
+
+  const photoCountByAlbumId = useMemo(() => {
+    const map = new Map<string, number>();
+    allPhotographs.forEach((p) => {
+      map.set(p.albumId, (map.get(p.albumId) ?? 0) + 1);
+    });
+    return map;
+  }, [allPhotographs]);
+
+  const selectedAlbumForDeletion = useMemo(
+    () =>
+      photoAlbumFilter !== 'all'
+        ? albums.find((a) => a.id === photoAlbumFilter) ?? null
+        : null,
+    [albums, photoAlbumFilter]
+  );
+
+  const selectedAlbumTotalPhotos = useMemo(
+    () =>
+      photoAlbumFilter !== 'all'
+        ? allPhotographs.filter((p) => p.albumId === photoAlbumFilter)
+        : [],
+    [allPhotographs, photoAlbumFilter]
+  );
+
+  useEffect(() => {
+    if (
+      photoAlbumFilter !== 'all' &&
+      !albums.some((a) => a.id === photoAlbumFilter)
+    ) {
+      setPhotoAlbumFilter('all');
+      setConfirmAlbumDeleteId(null);
     }
-    if (photoFilter === 'hidden') {
-      return allPhotographs.filter(
-        (p) => !p.isApproved || !p.isPublished || p.albumIsPrivate
-      );
-    }
-    return allPhotographs;
-  }, [allPhotographs, photoFilter]);
+  }, [albums, photoAlbumFilter]);
 
   const openRequestsCount = useMemo(
     () => requests.filter((r) => r.status === 'open').length,
@@ -474,6 +527,45 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     setFeedback({
       type: 'ok',
       msg: `Permanently deleted ${res.data.deletedCount} frame${res.data.deletedCount === 1 ? '' : 's'} from the archive.`,
+    });
+  };
+
+  const runDeletePhotosInAlbum = async (albumId: string) => {
+    const album = albums.find((a) => a.id === albumId);
+    const targetIds = allPhotographs
+      .filter((p) => p.albumId === albumId)
+      .map((p) => p.id);
+    if (targetIds.length === 0) {
+      setConfirmAlbumDeleteId(null);
+      return;
+    }
+
+    setBusy(true);
+    setFeedback(null);
+    setBulkActionProgress({
+      done: 0,
+      total: targetIds.length,
+      label: `Deleting photos from "${album?.title ?? 'album'}"`,
+    });
+    const res = await bulkDeletePhotographs(targetIds, (done, total) => {
+      setBulkActionProgress({
+        done,
+        total,
+        label: `Deleting photos from "${album?.title ?? 'album'}"`,
+      });
+    });
+    setBulkActionProgress(null);
+    setBusy(false);
+    setConfirmAlbumDeleteId(null);
+    if (!res.ok) {
+      setFeedback({ type: 'err', msg: res.error });
+      return;
+    }
+    const deletedSet = new Set(targetIds);
+    setSelectedPhotoIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+    setFeedback({
+      type: 'ok',
+      msg: `Deleted all ${res.data.deletedCount} photo${res.data.deletedCount === 1 ? '' : 's'} from album "${album?.title ?? 'selected album'}".`,
     });
   };
 
@@ -690,77 +782,119 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
 
   const processBulkFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter(
-      (f) => f.type.startsWith('image/') || isVideoFileCandidate(f)
+      (f) =>
+        f.type.startsWith('image/') ||
+        /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(f.name) ||
+        isVideoFileCandidate(f)
     );
     if (files.length === 0) {
       setFeedback({
         type: 'err',
-        msg: 'No supported image or video files found. Select JPEG, PNG, or WebP images, or MP4, WebM, MOV, or M4V videos.',
+        msg: 'No supported image or video files found. Select images (JPEG, PNG, WebP, etc.) or MP4, WebM, MOV, M4V videos.',
       });
       return;
     }
 
+    bulkPrepCancelRef.current = false;
+    setBulkPrepStopping(false);
     setFeedback(null);
     setBulkCompressing({ done: 0, total: files.length });
 
-    const prepared: BulkQueueItem[] = [];
+    const pendingFlush: BulkQueueItem[] = [];
     const failedFiles: string[] = [];
     const categoryTitle = selectedBulkCategoryName || 'Archive Category';
+    let nextIndex = 0;
+    let completedCount = 0;
+    let totalAdded = 0;
+    let lastProgressUpdate = 0;
 
-    for (let i = 0; i < files.length; i += 1) {
-      const file = files[i];
-      setBulkCompressing({ done: i, total: files.length });
+    const flushPrepared = (forceFlush = false) => {
+      if (pendingFlush.length >= 25 || (forceFlush && pendingFlush.length > 0)) {
+        const chunk = pendingFlush.splice(0, pendingFlush.length);
+        totalAdded += chunk.length;
+        setBulkQueue((prev) => [...prev, ...chunk]);
+      }
+    };
 
-      if (isVideoFileCandidate(file)) {
-        const res = await inspectVideoFile(file);
-        if (res.ok) {
-          const previewUrl = registerObjectUrl(URL.createObjectURL(file));
-          prepared.push({
-            queueId: `q-vid-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-            title: categoryTitle,
-            caption: '',
-            imageUrl: previewUrl,
-            objectPreviewUrl: previewUrl,
-            videoFile: res.data,
-            mediaType: 'video',
-            aspectRatio: res.data.aspectRatio,
-            sourceLabel: `${file.name} (${formatBytesLabel(file.size)}) · VIDEO`,
-          });
+    const workerCount = Math.min(4, files.length);
+    const runWorker = async () => {
+      while (true) {
+        if (bulkPrepCancelRef.current) return;
+        const i = nextIndex;
+        nextIndex += 1;
+        if (i >= files.length) return;
+
+        const file = files[i];
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        if (bulkPrepCancelRef.current) return;
+
+        if (isVideoFileCandidate(file)) {
+          const res = await inspectVideoFile(file);
+          if (res.ok) {
+            const previewUrl = registerObjectUrl(URL.createObjectURL(file));
+            pendingFlush.push({
+              queueId: `q-vid-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+              title: categoryTitle,
+              caption: '',
+              imageUrl: previewUrl,
+              objectPreviewUrl: previewUrl,
+              videoFile: res.data,
+              mediaType: 'video',
+              aspectRatio: res.data.aspectRatio,
+              sourceLabel: `${file.name} (${formatBytesLabel(file.size)}) · VIDEO`,
+            });
+          } else {
+            failedFiles.push(`${file.name}: ${res.error}`);
+          }
         } else {
-          failedFiles.push(`${file.name}: ${res.error}`);
+          const res = await compressImageFileForFirestore(file);
+          if (res.ok) {
+            pendingFlush.push({
+              queueId: `q-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+              title: categoryTitle,
+              caption: '',
+              imageUrl: res.dataUrl,
+              mediaType: 'image',
+              aspectRatio: res.aspectRatio,
+              sourceLabel: `${file.name} (${Math.round(res.dataUrl.length / 1024)} KB)`,
+            });
+          } else {
+            failedFiles.push(`${file.name}: ${res.error}`);
+          }
         }
-        continue;
-      }
 
-      const res = await compressImageFileForFirestore(file);
-      if (res.ok) {
-        prepared.push({
-          queueId: `q-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-          title: categoryTitle,
-          caption: '',
-          imageUrl: res.dataUrl,
-          mediaType: 'image',
-          aspectRatio: res.aspectRatio,
-          sourceLabel: `${file.name} (${Math.round(res.dataUrl.length / 1024)} KB)`,
-        });
-      } else {
-        failedFiles.push(`${file.name}: ${res.error}`);
+        completedCount += 1;
+        flushPrepared(false);
+        const now = Date.now();
+        if (now - lastProgressUpdate > 60 || completedCount === files.length) {
+          lastProgressUpdate = now;
+          setBulkCompressing({ done: completedCount, total: files.length });
+        }
       }
-    }
+    };
 
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    flushPrepared(true);
+
+    const wasStopped = bulkPrepCancelRef.current;
+    bulkPrepCancelRef.current = false;
+    setBulkPrepStopping(false);
     setBulkCompressing(null);
-    if (prepared.length > 0) {
-      setBulkQueue((prev) => [...prev, ...prepared]);
-    }
-    if (failedFiles.length > 0) {
-      setFeedback({
-        type: 'err',
-        msg: `Queued ${prepared.length} item(s). ${failedFiles.length} skipped (${failedFiles[0]}).`,
-      });
-    } else if (prepared.length > 0) {
+
+    if (wasStopped) {
       setFeedback({
         type: 'ok',
-        msg: `Queued ${prepared.length} media item${prepared.length === 1 ? '' : 's'} under "${categoryTitle}". Review captions and click Upload All.`,
+        msg: `Preparation stopped. Queued ${totalAdded} media item${totalAdded === 1 ? '' : 's'} under "${categoryTitle}".`,
+      });
+    } else if (failedFiles.length > 0) {
+      setFeedback({
+        type: 'err',
+        msg: `Queued ${totalAdded} item(s). ${failedFiles.length} skipped (${failedFiles[0]}).`,
+      });
+    } else if (totalAdded > 0) {
+      setFeedback({
+        type: 'ok',
+        msg: `Queued ${totalAdded} media item${totalAdded === 1 ? '' : 's'} under "${categoryTitle}". Review captions and click Upload All.`,
       });
     }
   };
@@ -846,6 +980,8 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     }
 
     const batchTitle = selectedBulkCategoryName || bulkQueue[0].title;
+    bulkCancelRef.current = false;
+    setBulkAbortRequested(false);
     setBusy(true);
     setFeedback(null);
     setBulkUploading({ completed: 0, total: bulkQueue.length, currentTitle: batchTitle });
@@ -868,12 +1004,21 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
       downloadPermitted: bulkDownload,
     }));
 
-    const res = await bulkAddPhotographs(payload, (progress) => {
-      setBulkUploading(progress);
-    });
-
-    setBulkUploading(null);
-    setBusy(false);
+    let res: Awaited<ReturnType<typeof bulkAddPhotographs>>;
+    try {
+      res = await bulkAddPhotographs(
+        payload,
+        (progress) => {
+          setBulkUploading(progress);
+        },
+        () => bulkCancelRef.current
+      );
+    } finally {
+      bulkCancelRef.current = false;
+      setBulkAbortRequested(false);
+      setBulkUploading(null);
+      setBusy(false);
+    }
 
     if (!res.ok) {
       setFeedback({ type: 'err', msg: res.error });
@@ -984,81 +1129,70 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
     }
 
     setBusy(true);
+    setSingleUploadStatus('Saving to Database...');
     setFeedback(null);
 
-    if (editingPhoto) {
-      const res = await updatePhotograph(editingPhoto.id, {
-        title: resolvedTitle,
-        caption: photoCaption,
-        albumId: photoAlbumId,
-        categoryId: photoCategoryId,
-        capturedDate,
-        photographer,
-        cameraSpecs,
-        aspectRatio,
-        isApproved: approveImmediately,
-        isPublished: publishImmediately,
-        downloadPermitted: allowDownload,
-      });
-      showResult(res, `Updated archive record under "${resolvedTitle}".`);
-      if (res.ok) {
-        setShowPhotoForm(false);
-        setEditingPhoto(null);
+    try {
+      if (editingPhoto) {
+        const res = await updatePhotograph(editingPhoto.id, {
+          title: resolvedTitle,
+          caption: photoCaption,
+          albumId: photoAlbumId,
+          categoryId: photoCategoryId,
+          capturedDate,
+          photographer,
+          cameraSpecs,
+          aspectRatio,
+          isApproved: approveImmediately,
+          isPublished: publishImmediately,
+          downloadPermitted: allowDownload,
+        });
+        showResult(res, `Updated archive record under "${resolvedTitle}".`);
+        if (res.ok) {
+          setShowPhotoForm(false);
+          setEditingPhoto(null);
+        }
+      } else {
+        const finalImageUrl = pendingVideoFile ? '' : compressedDataUrl || imageUrlInput.trim();
+        const detectedType: MediaType = pendingVideoFile
+          ? 'video'
+          : compressedDataUrl
+          ? 'image'
+          : inferMediaTypeFromUrl(finalImageUrl);
+        const res = await addPhotograph(
+          {
+            title: resolvedTitle,
+            caption: photoCaption,
+            albumId: photoAlbumId,
+            categoryId: photoCategoryId,
+            imageUrl: finalImageUrl,
+            videoFile: pendingVideoFile ?? undefined,
+            mediaType: detectedType,
+            aspectRatio,
+            capturedDate,
+            photographer,
+            cameraSpecs,
+            isApproved: approveImmediately,
+            isPublished: publishImmediately,
+            downloadPermitted: allowDownload,
+          },
+          (status) => setSingleUploadStatus(status)
+        );
+        showResult(
+          res,
+          `Saved ${detectedType === 'video' ? 'video' : 'photograph'} under "${resolvedTitle}" to archive.`
+        );
+        if (res.ok) {
+          setShowPhotoForm(false);
+          setCompressedDataUrl('');
+          setImageUrlInput('');
+          clearPendingVideo();
+        }
       }
-    } else {
-      const finalImageUrl = pendingVideoFile ? '' : compressedDataUrl || imageUrlInput.trim();
-      const detectedType: MediaType = pendingVideoFile
-        ? 'video'
-        : compressedDataUrl
-        ? 'image'
-        : inferMediaTypeFromUrl(finalImageUrl);
-      const res = await addPhotograph({
-        title: resolvedTitle,
-        caption: photoCaption,
-        albumId: photoAlbumId,
-        categoryId: photoCategoryId,
-        imageUrl: finalImageUrl,
-        videoFile: pendingVideoFile ?? undefined,
-        mediaType: detectedType,
-        aspectRatio,
-        capturedDate,
-        photographer,
-        cameraSpecs,
-        isApproved: approveImmediately,
-        isPublished: publishImmediately,
-        downloadPermitted: allowDownload,
-      });
-      showResult(
-        res,
-        `Saved ${detectedType === 'video' ? 'video' : 'photograph'} under "${resolvedTitle}" to archive.`
-      );
-      if (res.ok) {
-        setShowPhotoForm(false);
-        setCompressedDataUrl('');
-        setImageUrlInput('');
-        clearPendingVideo();
-      }
+    } finally {
+      setSingleUploadStatus(null);
+      setBusy(false);
     }
-
-    setBusy(false);
-  };
-
-  const handleAddViewer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    const res = await addAuthorizedViewer({
-      email: viewerEmail,
-      name: viewerName,
-      role: viewerRole,
-    });
-    showResult(res, `Authorized viewer "${viewerEmail.trim().toLowerCase()}".`);
-    if (res.ok) {
-      setViewerName('');
-      setViewerEmail('');
-      setViewerRole('Student');
-    }
-    setBusy(false);
   };
 
   const handleCoverFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1103,25 +1237,33 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
   const handleSaveCoverPage = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setCoverUploadStatus('Saving Cover Page...');
     setFeedback(null);
 
-    const res = await updateCoverSettings({
-      eyebrow: coverEyebrow,
-      headline: coverHeadline,
-      description: coverDesc,
-      primaryCtaLabel: coverPrimaryCta,
-      secondaryCtaLabel: coverSecondaryCta,
-      mediaType: coverPendingVideo ? 'video' : coverMediaType,
-      mediaUrl: coverPendingVideo ? '' : coverMediaUrl.trim(),
-      videoFile: coverPendingVideo ?? undefined,
-      videoMode: coverVideoMode,
-    });
+    try {
+      const res = await updateCoverSettings(
+        {
+          eyebrow: coverEyebrow,
+          headline: coverHeadline,
+          description: coverDesc,
+          primaryCtaLabel: coverPrimaryCta,
+          secondaryCtaLabel: coverSecondaryCta,
+          mediaType: coverPendingVideo ? 'video' : coverMediaType,
+          mediaUrl: coverPendingVideo ? '' : coverMediaUrl.trim(),
+          videoFile: coverPendingVideo ?? undefined,
+          videoMode: coverVideoMode,
+        },
+        (status) => setCoverUploadStatus(status)
+      );
 
-    showResult(res, 'Cover page updated and synced live.');
-    if (res.ok) {
-      clearPendingCoverVideo();
+      showResult(res, 'Cover page updated and synced live.');
+      if (res.ok) {
+        clearPendingCoverVideo();
+      }
+    } finally {
+      setCoverUploadStatus(null);
+      setBusy(false);
     }
-    setBusy(false);
   };
 
   const handleResetCoverPage = async () => {
@@ -1163,6 +1305,14 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
           <div className="flex flex-wrap items-center gap-3">
             {adminPortalUnlocked && isAdmin && (
               <>
+                <button
+                  type="button"
+                  onClick={() => retryConnection()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-[rgba(244,239,230,0.16)] px-3 py-1.5 font-mono text-[11px] tracking-[0.12em] text-[#D8D0C5] uppercase transition-colors hover:border-[#D4A359] hover:text-[#F4EFE6]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Sync</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1576,7 +1726,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
             )}
 
             {/* Curator Identity & Live Archive Metrics */}
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
               <div className="rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210] p-4">
                 <p className="font-mono text-[10px] tracking-[0.18em] text-[#A89F91] uppercase">
                   Published Plates
@@ -1612,13 +1762,24 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
               </div>
               <div className="rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210] p-4">
                 <p className="font-mono text-[10px] tracking-[0.18em] text-[#A89F91] uppercase">
+                  Archive Opens
+                </p>
+                <p className="mt-1 font-serif text-3xl text-[#D4A359] tabular-nums">
+                  {archiveOpenCount.toLocaleString()}
+                </p>
+                <p className="mt-1 font-mono text-[11px] text-[#A89F91]">
+                  Total visitor sessions
+                </p>
+              </div>
+              <div className="rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210] p-4">
+                <p className="font-mono text-[10px] tracking-[0.18em] text-[#A89F91] uppercase">
                   Open Requests
                 </p>
                 <p className="mt-1 font-serif text-3xl text-[#D4A359] tabular-nums">
                   {openRequestsCount}
                 </p>
                 <p className="mt-1 flex items-center gap-1 font-mono text-[11px] text-emerald-300">
-                  <ShieldCheck className="h-3 w-3" />
+                  <ShieldCheck className="h-3 w-3 shrink-0" />
                   <span className="truncate">{user.email}</span>
                 </p>
               </div>
@@ -1686,20 +1847,6 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('viewers');
-                    setFeedback(null);
-                  }}
-                  className={`cursor-pointer whitespace-nowrap rounded-sm px-4 py-2 font-mono text-xs tracking-[0.12em] uppercase transition-colors ${
-                    activeTab === 'viewers'
-                      ? 'bg-[#D4A359] font-semibold text-[#0B0A09]'
-                      : 'border border-[rgba(244,239,230,0.14)] text-[#A89F91] hover:text-[#F4EFE6]'
-                  }`}
-                >
-                  Authorized Viewers ({authorizedViewers.filter((v) => v.isActive).length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
                     setActiveTab('requests');
                     setFeedback(null);
                   }}
@@ -1748,7 +1895,10 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                       <button
                         key={flt}
                         type="button"
-                        onClick={() => setPhotoFilter(flt)}
+                        onClick={() => {
+                          setPhotoFilter(flt);
+                          setAdminPhotosLimit(50);
+                        }}
                         className={`cursor-pointer rounded-sm border px-3 py-1.5 font-mono text-[11px] uppercase transition-colors ${
                           photoFilter === flt
                             ? 'border-[#D4A359] bg-[#D4A359]/15 text-[#D4A359]'
@@ -1762,6 +1912,75 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                           : 'Unpublished / Private'}
                       </button>
                     ))}
+
+                    {albums.length > 0 && (
+                      <select
+                        aria-label="Filter photographs by album"
+                        value={photoAlbumFilter}
+                        onChange={(e) => {
+                          setPhotoAlbumFilter(e.target.value);
+                          setConfirmAlbumDeleteId(null);
+                          setConfirmBulkDelete(false);
+                          setAdminPhotosLimit(50);
+                        }}
+                        className="max-w-[240px] rounded-sm border border-[rgba(244,239,230,0.18)] bg-[#141210] px-3 py-1.5 font-mono text-[11px] text-[#F4EFE6] focus:border-[#D4A359] focus:outline-none"
+                      >
+                        <option value="all">
+                          All Albums ({allPhotographs.length})
+                        </option>
+                        {albums.map((alb) => (
+                          <option key={alb.id} value={alb.id}>
+                            {alb.title} ({photoCountByAlbumId.get(alb.id) ?? 0})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {selectedAlbumForDeletion &&
+                      selectedAlbumTotalPhotos.length > 0 &&
+                      (confirmAlbumDeleteId === selectedAlbumForDeletion.id ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] text-amber-300">
+                            Delete all {selectedAlbumTotalPhotos.length} in &ldquo;
+                            {selectedAlbumForDeletion.title}&rdquo;?
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void runDeletePhotosInAlbum(selectedAlbumForDeletion.id)
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-amber-400 bg-amber-500/20 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-amber-200 uppercase hover:bg-amber-500/30 disabled:opacity-45"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>
+                              Confirm ({selectedAlbumTotalPhotos.length})
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmAlbumDeleteId(null)}
+                            className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.18)] px-2.5 py-1.5 font-mono text-[11px] text-[#A89F91] uppercase hover:text-[#F4EFE6]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            setConfirmAlbumDeleteId(selectedAlbumForDeletion.id)
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] text-amber-300 uppercase hover:border-amber-400 hover:bg-amber-500/20 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>
+                            Delete Album Photos ({selectedAlbumTotalPhotos.length})
+                          </span>
+                        </button>
+                      ))}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -2055,7 +2274,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                       className="cursor-pointer rounded-sm bg-[#D4A359] px-5 py-2 font-mono text-xs font-semibold tracking-[0.12em] text-[#0B0A09] uppercase hover:bg-[#E2B46A] disabled:opacity-50"
                     >
                       {busy
-                        ? 'Saving to Database...'
+                        ? singleUploadStatus || 'Saving to Database...'
                         : editingPhoto
                         ? 'Update Record'
                         : pendingVideoFile ||
@@ -2096,6 +2315,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                               }
                             });
                             setBulkQueue([]);
+                            setBulkQueueLimit(40);
                           }}
                           className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.16)] px-3 py-1.5 font-mono text-[11px] text-[#A89F91] uppercase hover:border-amber-400 hover:text-amber-300 disabled:opacity-45"
                         >
@@ -2237,27 +2457,58 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                       >
                         <UploadCloud className="h-7 w-7 text-[#D4A359]" />
                         <p className="mt-2 font-serif text-lg text-[#F4EFE6]">
-                          Drop multiple photos or videos here
+                          Drop multiple photos, videos, or a folder here
                         </p>
                         <p className="mt-1 text-xs text-[#A89F91]">
-                          JPEG, PNG, WebP images &amp; MP4, WebM, MOV, M4V videos — no count limit
+                          Upload 999+ images &amp; videos with zero count limits — select files or an entire folder
                         </p>
-                        <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-sm border border-[rgba(244,239,230,0.22)] bg-[#141210] px-4 py-2 font-mono text-xs text-[#F4EFE6] uppercase transition-colors hover:border-[#D4A359] hover:text-[#D4A359]">
-                          <ImagePlus className="h-3.5 w-3.5" />
-                          <span>Choose Photos or Videos</span>
-                          <input
-                            type="file"
-                            multiple
-                            accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
-                            disabled={busy || Boolean(bulkCompressing)}
-                            onChange={handleBulkFileSelect}
-                            className="sr-only"
-                          />
-                        </label>
+                        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                          <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-[rgba(244,239,230,0.22)] bg-[#141210] px-4 py-2 font-mono text-xs text-[#F4EFE6] uppercase transition-colors hover:border-[#D4A359] hover:text-[#D4A359]">
+                            <ImagePlus className="h-3.5 w-3.5" />
+                            <span>Choose Files</span>
+                            <input
+                              type="file"
+                              multiple
+                              accept="image/*,video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
+                              disabled={busy || Boolean(bulkCompressing)}
+                              onChange={handleBulkFileSelect}
+                              className="sr-only"
+                            />
+                          </label>
+                          <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-[#D4A359]/40 bg-[#141210] px-4 py-2 font-mono text-xs text-[#D4A359] uppercase transition-colors hover:border-[#D4A359] hover:bg-[#D4A359]/10">
+                            <FolderPlus className="h-3.5 w-3.5" />
+                            <span>Choose Folder (999+)</span>
+                            <input
+                              type="file"
+                              multiple
+                              disabled={busy || Boolean(bulkCompressing)}
+                              onChange={handleBulkFileSelect}
+                              className="sr-only"
+                              {...({
+                                webkitdirectory: '',
+                                directory: '',
+                              } as React.InputHTMLAttributes<HTMLInputElement>)}
+                            />
+                          </label>
+                        </div>
                         {bulkCompressing && (
-                          <p className="mt-3 font-mono text-xs text-[#D4A359]">
-                            Preparing {bulkCompressing.done + 1} of {bulkCompressing.total}...
-                          </p>
+                          <div className="mt-3 flex flex-wrap items-center justify-center gap-3">
+                            <p className="font-mono text-xs text-[#D4A359] tabular-nums">
+                              Preparing {Math.min(bulkCompressing.done + 1, bulkCompressing.total)} of{' '}
+                              {bulkCompressing.total}...
+                            </p>
+                            <button
+                              type="button"
+                              disabled={bulkPrepStopping}
+                              onClick={() => {
+                                bulkPrepCancelRef.current = true;
+                                setBulkPrepStopping(true);
+                              }}
+                              className="cursor-pointer rounded-sm border border-amber-500/40 px-2 py-0.5 font-mono text-[10px] text-amber-300 uppercase hover:border-amber-400 disabled:opacity-50"
+                            >
+                              {bulkPrepStopping ? 'Stopping...' : 'Stop'}
+                            </button>
+                          </div>
                         )}
                       </div>
 
@@ -2291,7 +2542,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                     {/* Editable Queue Preview */}
                     {bulkQueue.length > 0 && (
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="font-mono text-[11px] tracking-[0.14em] text-[#D4A359] uppercase">
                             Queued Archive Items ({bulkQueue.length})
                           </p>
@@ -2301,7 +2552,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                         </div>
 
                         <div className="max-h-96 space-y-2.5 overflow-y-auto pr-1">
-                          {bulkQueue.map((item, idx) => (
+                          {bulkQueue.slice(0, bulkQueueLimit).map((item, idx) => (
                             <div
                               key={item.queueId}
                               className={`flex flex-col gap-3 rounded-sm border p-3 sm:flex-row sm:items-center ${
@@ -2406,13 +2657,38 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                             </div>
                           ))}
                         </div>
+
+                        {bulkQueue.length > bulkQueueLimit && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#0B0A09] px-3 py-2 font-mono text-[11px] text-[#A89F91]">
+                            <span>
+                              Showing {Math.min(bulkQueueLimit, bulkQueue.length)} of{' '}
+                              {bulkQueue.length} queued items (all {bulkQueue.length} will upload)
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setBulkQueueLimit((prev) => prev + 50)}
+                                className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.18)] px-2.5 py-1 text-[#F4EFE6] hover:border-[#D4A359]"
+                              >
+                                Show 50 More
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setBulkQueueLimit(bulkQueue.length)}
+                                className="cursor-pointer rounded-sm border border-[#D4A359]/40 px-2.5 py-1 text-[#D4A359] hover:bg-[#D4A359]/10"
+                              >
+                                Show All
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
 
                     {/* Progress Bar */}
                     {bulkUploading && (
                       <div className="space-y-2 rounded-sm border border-[#D4A359]/30 bg-[#0B0A09] p-4">
-                        <div className="flex items-center justify-between font-mono text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
                           <span className="text-[#D4A359]">
                             Uploading {Math.min(bulkUploading.completed + 1, bulkUploading.total)}{' '}
                             of {bulkUploading.total}
@@ -2420,12 +2696,25 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                               ? `: ${bulkUploading.currentTitle}`
                               : ''}
                           </span>
-                          <span className="tabular-nums text-[#A89F91]">
-                            {Math.round(
-                              (bulkUploading.completed / Math.max(bulkUploading.total, 1)) * 100
-                            )}
-                            %
-                          </span>
+                          <div className="flex items-center gap-3">
+                            <span className="tabular-nums text-[#A89F91]">
+                              {Math.round(
+                                (bulkUploading.completed / Math.max(bulkUploading.total, 1)) * 100
+                              )}
+                              %
+                            </span>
+                            <button
+                              type="button"
+                              disabled={bulkAbortRequested}
+                              onClick={() => {
+                                bulkCancelRef.current = true;
+                                setBulkAbortRequested(true);
+                              }}
+                              className="cursor-pointer rounded-sm border border-amber-500/40 px-2.5 py-1 font-mono text-[10px] text-amber-300 uppercase hover:border-amber-400 hover:bg-amber-500/10 disabled:opacity-50"
+                            >
+                              {bulkAbortRequested ? 'Stopping...' : 'Stop Upload'}
+                            </button>
+                          </div>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-[rgba(244,239,230,0.1)]">
                           <div
@@ -2759,8 +3048,9 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                     No photographs match this filter.
                   </p>
                 ) : (
-                  <div className="divide-y divide-[rgba(244,239,230,0.08)] rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210]">
-                    {filteredPhotographs.map((photo) => {
+                  <div className="space-y-4">
+                    <div className="divide-y divide-[rgba(244,239,230,0.08)] rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210]">
+                      {filteredPhotographs.slice(0, adminPhotosLimit).map((photo) => {
                       const isPublic =
                         photo.isApproved && photo.isPublished && !photo.albumIsPrivate;
                       const isSelected = selectedIdSet.has(photo.id);
@@ -2812,6 +3102,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                                 {photo.title}
                               </p>
                               <p className="truncate text-xs text-[#A89F91]">
+                                {albumTitleById.get(photo.albumId) ?? 'Archive Album'} ·{' '}
                                 {photo.photographer} · {photo.capturedDate}
                               </p>
                             </div>
@@ -2921,6 +3212,31 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                         </div>
                       );
                     })}
+                    </div>
+                    {filteredPhotographs.length > adminPhotosLimit && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-[rgba(244,239,230,0.12)] bg-[#141210] px-5 py-3 font-mono text-xs text-[#A89F91]">
+                        <span>
+                          Showing {Math.min(adminPhotosLimit, filteredPhotographs.length)} of{' '}
+                          {filteredPhotographs.length} plates
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setAdminPhotosLimit((prev) => prev + 50)}
+                            className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.2)] px-3 py-1.5 text-[11px] text-[#F4EFE6] uppercase hover:border-[#D4A359]"
+                          >
+                            Load 50 More
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAdminPhotosLimit(filteredPhotographs.length)}
+                            className="cursor-pointer rounded-sm border border-[#D4A359]/40 px-3 py-1.5 text-[11px] text-[#D4A359] uppercase hover:bg-[#D4A359]/10"
+                          >
+                            Show All ({filteredPhotographs.length})
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -3133,7 +3449,58 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                             </p>
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {count > 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setPhotoAlbumFilter(album.id);
+                                    setPhotoFilter('all');
+                                    setAdminPhotosLimit(50);
+                                    setConfirmAlbumDeleteId(null);
+                                    setActiveTab('photographs');
+                                    setFeedback(null);
+                                  }}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-[rgba(244,239,230,0.14)] px-3 py-1.5 text-xs text-[#D4A359] hover:border-[#D4A359]"
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                  <span>Photos ({count})</span>
+                                </button>
+                                {confirmAlbumDeleteId === album.id ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void runDeletePhotosInAlbum(album.id)}
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-amber-400 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-45"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                      <span>Confirm Delete {count}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmAlbumDeleteId(null)}
+                                      className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.16)] px-2.5 py-1.5 text-xs text-[#A89F91] hover:text-[#F4EFE6]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => setConfirmAlbumDeleteId(album.id)}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300 hover:border-amber-400 hover:bg-amber-500/20 disabled:opacity-45"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    <span>Delete Photos</span>
+                                  </button>
+                                )}
+                              </>
+                            )}
                             <button
                               type="button"
                               disabled={busy}
@@ -3695,184 +4062,10 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                       disabled={busy}
                       className="cursor-pointer rounded-sm bg-[#D4A359] px-5 py-2.5 font-mono text-xs font-semibold tracking-[0.1em] text-[#0B0A09] uppercase hover:bg-[#E2B46A] disabled:opacity-50"
                     >
-                      {busy ? 'Saving Cover Page...' : 'Save Cover Page'}
+                      {busy ? coverUploadStatus || 'Saving Cover Page...' : 'Save Cover Page'}
                     </button>
                   </div>
                 </form>
-              </div>
-            )}
-
-            {/* AUTHORIZED VIEWERS TAB */}
-            {activeTab === 'viewers' && (
-              <div className="space-y-8">
-                <form
-                  onSubmit={handleAddViewer}
-                  className="rounded-sm border border-[rgba(244,239,230,0.12)] bg-[#141210] p-6"
-                >
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#D4A359]">
-                    <Users className="h-4 w-4" />
-                    <span>Authorize a Viewer to Share &amp; Download Media</span>
-                  </div>
-                  <p className="mt-1.5 text-xs text-[#A89F91]">
-                    Only viewers added here (with an active status) and archive curators
-                    can share links or download permitted photographs and videos when
-                    signed in with Google.
-                  </p>
-
-                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
-                    <div>
-                      <label
-                        htmlFor="admin-viewer-name"
-                        className="block text-xs text-[#D8D0C5]"
-                      >
-                        Viewer Full Name
-                      </label>
-                      <input
-                        id="admin-viewer-name"
-                        type="text"
-                        required
-                        maxLength={120}
-                        value={viewerName}
-                        onChange={(e) => setViewerName(e.target.value)}
-                        placeholder="e.g., Aarav Patel"
-                        className="mt-1.5 w-full rounded-sm border border-[rgba(244,239,230,0.14)] bg-[#0B0A09] px-3 py-2 text-sm text-[#F4EFE6]"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="admin-viewer-email"
-                        className="block text-xs text-[#D8D0C5]"
-                      >
-                        Google Account Email
-                      </label>
-                      <input
-                        id="admin-viewer-email"
-                        type="email"
-                        required
-                        maxLength={160}
-                        value={viewerEmail}
-                        onChange={(e) => setViewerEmail(e.target.value)}
-                        placeholder="viewer@gmail.com"
-                        className="mt-1.5 w-full rounded-sm border border-[rgba(244,239,230,0.14)] bg-[#0B0A09] px-3 py-2 text-sm text-[#F4EFE6]"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="admin-viewer-role"
-                        className="block text-xs text-[#D8D0C5]"
-                      >
-                        Role / Affiliation
-                      </label>
-                      <select
-                        id="admin-viewer-role"
-                        value={viewerRole}
-                        onChange={(e) => setViewerRole(e.target.value)}
-                        className="mt-1.5 w-full rounded-sm border border-[rgba(244,239,230,0.14)] bg-[#0B0A09] px-3 py-2 text-sm text-[#F4EFE6]"
-                      >
-                        <option value="Student">Student</option>
-                        <option value="Alumni">Alumni</option>
-                        <option value="Faculty / Staff">Faculty / Staff</option>
-                        <option value="Parent / Guardian">Parent / Guardian</option>
-                        <option value="Photographer">Event Photographer</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="mt-4">
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm bg-[#D4A359] px-4 py-2 font-mono text-xs font-semibold tracking-[0.1em] text-[#0B0A09] uppercase hover:bg-[#E2B46A] disabled:opacity-50"
-                    >
-                      <UserCheck className="h-3.5 w-3.5" />
-                      <span>Authorize Viewer</span>
-                    </button>
-                  </div>
-                </form>
-
-                {authorizedViewers.length === 0 ? (
-                  <p className="rounded-sm border border-[rgba(244,239,230,0.08)] bg-[#141210] p-8 text-center text-xs text-[#A89F91]">
-                    No viewers authorized yet. Add a viewer Google email above to grant
-                    share and download privileges.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[rgba(244,239,230,0.08)] rounded-sm border border-[rgba(244,239,230,0.1)] bg-[#141210]">
-                    {authorizedViewers.map((viewer) => (
-                      <div
-                        key={viewer.id}
-                        className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                            <span
-                              className={
-                                viewer.isActive ? 'text-emerald-300' : 'text-amber-300'
-                              }
-                            >
-                              {viewer.isActive ? 'Authorized' : 'Suspended'}
-                            </span>
-                            <span>·</span>
-                            <span className="text-[#A89F91]">{viewer.role}</span>
-                          </div>
-                          <p className="mt-1 font-serif text-lg text-[#F4EFE6]">
-                            {viewer.name}
-                          </p>
-                          <p className="truncate font-mono text-xs text-[#D4A359]">
-                            {viewer.email}
-                          </p>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              const res = await toggleAuthorizedViewerActive(viewer.id);
-                              showResult(
-                                res,
-                                `${viewer.isActive ? 'Suspended' : 'Reactivated'} access for ${viewer.email}.`
-                              );
-                              setBusy(false);
-                            }}
-                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-3 py-1.5 text-xs ${
-                              viewer.isActive
-                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:border-amber-400'
-                                : 'border-[rgba(244,239,230,0.16)] bg-[#0B0A09] text-[#A89F91] hover:border-[#D4A359]'
-                            }`}
-                          >
-                            {viewer.isActive ? (
-                              <>
-                                <UserX className="h-3.5 w-3.5" />
-                                <span>Suspend</span>
-                              </>
-                            ) : (
-                              <>
-                                <UserCheck className="h-3.5 w-3.5" />
-                                <span>Activate</span>
-                              </>
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              const res = await deleteAuthorizedViewer(viewer.id);
-                              showResult(res, `Removed ${viewer.email} from authorized viewers.`);
-                              setBusy(false);
-                            }}
-                            aria-label={`Remove ${viewer.email}`}
-                            className="cursor-pointer rounded-sm border border-[rgba(244,239,230,0.12)] p-2 text-[#A89F91] transition-colors hover:border-amber-400 hover:text-amber-300"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
 
@@ -3884,11 +4077,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                     No correction or removal requests have been submitted.
                   </p>
                 ) : (
-                  requests.map((req) => {
-                    const alreadyAuthorizedViewer = authorizedViewers.some(
-                      (v) => v.email.toLowerCase() === req.contactEmail.trim().toLowerCase()
-                    );
-                    return (
+                  requests.map((req) => (
                     <div
                       key={req.id}
                       className="rounded-sm border border-[rgba(244,239,230,0.12)] bg-[#141210] p-5"
@@ -3921,29 +4110,6 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                          {req.requestType === 'download_permission' && !alreadyAuthorizedViewer && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                const res = await addAuthorizedViewer({
-                                  name: req.requesterName,
-                                  email: req.contactEmail,
-                                  role: req.requesterRole,
-                                });
-                                showResult(
-                                  res,
-                                  `Authorized ${req.contactEmail} as an archive viewer.`
-                                );
-                                setBusy(false);
-                              }}
-                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-[#D4A359]/45 bg-[#D4A359]/15 px-3 py-1.5 text-xs font-medium text-[#D4A359] hover:bg-[#D4A359]/25"
-                            >
-                              <UserCheck className="h-3.5 w-3.5" />
-                              <span>Authorize Viewer</span>
-                            </button>
-                          )}
                           <button
                             type="button"
                             disabled={busy}
@@ -3980,8 +4146,7 @@ export function AdminPortalPage({ onExitToArchive }: AdminPortalPageProps) {
                         {req.details}
                       </p>
                     </div>
-                  );
-                  })
+                  ))
                 )}
               </div>
             )}

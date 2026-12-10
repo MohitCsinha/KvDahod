@@ -1,7 +1,11 @@
 import { Camera, Film, Play } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isVideoMedia, Photograph } from '../types/archive';
-import { useResolvedMediaUrl } from '../utils/videoMedia';
+import {
+  isChunkedFirestoreVideoUrl,
+  peekResolvedMediaUrl,
+  useResolvedMediaUrl,
+} from '../utils/videoMedia';
 
 interface ArchivalMediaProps {
   photo: Photograph;
@@ -22,11 +26,16 @@ export function ArchivalMedia({
 }: ArchivalMediaProps) {
   const [failed, setFailed] = useState(false);
   const isVideo = isVideoMedia(photo);
+  const isChunkedVideo = isVideo && isChunkedFirestoreVideoUrl(photo.imageUrl);
+  const hasCachedChunkedVideo = isChunkedVideo && Boolean(peekResolvedMediaUrl(photo.imageUrl));
+  const shouldResolveNow =
+    !isChunkedVideo || mode === 'player' || hasCachedChunkedVideo;
+
   const {
     resolvedUrl,
     resolving,
     error: resolutionError,
-  } = useResolvedMediaUrl(photo.imageUrl);
+  } = useResolvedMediaUrl(shouldResolveNow ? photo.imageUrl : '');
 
   useEffect(() => {
     setFailed(false);
@@ -42,6 +51,30 @@ export function ArchivalMedia({
 
   if (photo.imageUrl && !failed && !resolutionError) {
     if (isVideo) {
+      if (isChunkedVideo && mode === 'thumbnail' && !resolvedUrl) {
+        return (
+          <div
+            className={`relative flex w-full flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-[#191613] via-[#100E0C] to-[#080706] p-5 text-center ${
+              naturalAspect ? fallbackAspectClass : 'h-full'
+            } ${className}`}
+          >
+            <div className="flex h-11 w-11 items-center justify-center rounded-full border border-[#D4A359]/40 bg-[#D4A359]/10 text-[#D4A359]">
+              <Play className="ml-0.5 h-5 w-5 fill-current" />
+            </div>
+            <p className="mt-3 line-clamp-1 font-serif text-base text-[#F4EFE6]">
+              {photo.title}
+            </p>
+            <p className="mt-1 font-mono text-[10px] tracking-[0.12em] text-[#A89F91] uppercase tabular-nums">
+              {photo.accessionNo}
+            </p>
+            <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-1.5 rounded-sm bg-black/75 px-2.5 py-1 font-mono text-[10px] tracking-[0.12em] text-[#D4A359] uppercase backdrop-blur-sm">
+              <Play className="h-3 w-3 fill-current" />
+              <span>Video</span>
+            </div>
+          </div>
+        );
+      }
+
       if (resolving || !resolvedUrl) {
         return (
           <div

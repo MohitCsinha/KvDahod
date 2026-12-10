@@ -1,10 +1,32 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, User } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+let firestoreDb: Firestore;
+try {
+  firestoreDb = initializeFirestore(
+    app,
+    {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    },
+    firebaseConfig.firestoreDatabaseId
+  );
+} catch {
+  firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+export const db = firestoreDb;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -94,6 +116,9 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isQuotaExceededError(error)) {
+    throw new Error(formatUserFriendlyFirestoreError(error));
+  }
   const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
@@ -123,23 +148,57 @@ export function isQuotaExceededError(error: unknown): boolean {
   );
 }
 
-export function formatUserFriendlyFirestoreError(error: unknown): string {
+export function formatUserFriendlyFirestoreError(
+  error: unknown,
+  scope: 'public' | 'admin' = 'admin'
+): string {
   const message = extractRawErrorMessage(error);
   const lower = message.toLowerCase();
 
   if (isQuotaExceededError(error)) {
+    if (scope === 'public') {
+      return 'Live archive synchronization is temporarily paused while daily database limits reset. Previously saved photographs remain viewable, or try again later.';
+    }
     return `Firestore daily free-tier quota exceeded (40k write units / 50k read units per day). Quota resets at midnight Pacific. View details or upgrade at ${FIRESTORE_UPGRADE_URL}`;
   }
   if (lower.includes('the client is offline') || lower.includes('unavailable')) {
     return 'Unable to reach the archive database right now. Please check your internet connection and try again.';
   }
   if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
+    if (scope === 'public') {
+      return 'This archive collection is currently unavailable or restricted.';
+    }
     return 'Permission denied by archive security rules. Sign in with an authorized curator account or verify your input.';
   }
   if (lower.includes('api-key-not-valid')) {
     return 'Firebase configuration could not be validated. Refresh the page or inspect firebase-applet-config.json.';
   }
   return message || 'A database error occurred while accessing the archive.';
+}
+
+export async function withFirestoreWriteTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 15000,
+  actionLabel = 'Database save'
+): Promise<T> {
+  let timer: number | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(
+        new Error(
+          `${actionLabel} timed out after ${Math.round(timeoutMs / 1000)}s. If your daily Firestore write quota is full or your connection stalled, wait for quota reset at midnight Pacific and try again.`
+        )
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+    }
+  }
 }
 
 export async function testConnection(): Promise<{ ok: boolean; error?: string }> {

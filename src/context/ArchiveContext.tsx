@@ -6,7 +6,9 @@ import {
   DocumentData,
   DocumentSnapshot,
   getDoc,
+  getDocFromCache,
   getDocs,
+  getDocsFromCache,
   limit,
   orderBy,
   Query,
@@ -14,6 +16,7 @@ import {
   QueryConstraint,
   QueryDocumentSnapshot,
   QuerySnapshot,
+  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
@@ -43,10 +46,10 @@ import {
   mapFirebaseUser,
   OperationType,
   testConnection,
+  withFirestoreWriteTimeout,
 } from '../firebase';
 import {
   Album,
-  AuthorizedViewer,
   Category,
   CorrectionRequest,
   CoverPageSettings,
@@ -66,6 +69,11 @@ import {
   generatePasscodeSaltHex,
 } from '../utils/adminPasscode';
 import {
+  clearArchiveSnapshotCache,
+  readArchiveSnapshotCache,
+  writeArchiveSnapshotCache,
+} from '../utils/archiveCache';
+import {
   buildChunkedVideoRefUrl,
   deleteMediaChunksFromFirestore,
   InspectedVideoFile,
@@ -79,6 +87,10 @@ const COVER_SYNC_AT_KEY = 'kvd_cover_sync_at_firebase_v1';
 const ARCHIVE_SYNC_META_KEY = 'kvd_archive_sync_meta_firebase_v1';
 const ADMIN_UNLOCK_SESSION_PREFIX = 'kvd_admin_unlocked_firebase_';
 const COVER_SYNC_TTL_MS = 30 * 60 * 1000;
+const OPEN_COUNT_STORAGE_KEY = 'kvd_archive_open_count_v1';
+const OPEN_COUNT_SYNC_AT_KEY = 'kvd_archive_open_sync_at_v1';
+const OPEN_COUNT_SESSION_KEY = 'kvd_archive_open_counted_session_v1';
+const OPEN_COUNT_SYNC_TTL_MS = 10 * 60 * 1000;
 
 export interface NewAlbumInput {
   title: string;
@@ -167,12 +179,6 @@ export interface BulkPhotoUpdateInput {
   categoryId?: string;
 }
 
-export interface NewAuthorizedViewerInput {
-  email: string;
-  name: string;
-  role: string;
-}
-
 export interface CoverSettingsInput {
   eyebrow: string;
   headline: string;
@@ -195,7 +201,6 @@ interface ArchiveContextValue {
   authReady: boolean;
   user: AuthUser | null;
   isAdmin: boolean;
-  isAuthorizedViewer: boolean;
   authError: string | null;
   adminPassMode: AdminPassMode;
   adminLockError: string | null;
@@ -210,12 +215,12 @@ interface ArchiveContextValue {
   lockAdminPortal: () => Promise<void>;
   isLoading: boolean;
   dbError: string | null;
+  archiveOpenCount: number;
   categories: Category[];
   albums: Album[];
   allPhotographs: Photograph[];
   publicPhotographs: Photograph[];
   requests: CorrectionRequest[];
-  authorizedViewers: AuthorizedViewer[];
   coverSettings: CoverPageSettings;
   coverLoaded: boolean;
   ensureArchiveLoaded: (force?: boolean) => Promise<void>;
@@ -240,10 +245,14 @@ interface ArchiveContextValue {
     input: UpdateAlbumInput
   ) => Promise<MutationResult>;
   deleteAlbum: (albumId: string) => Promise<MutationResult>;
-  addPhotograph: (input: NewPhotoInput) => Promise<MutationResult<Photograph>>;
+  addPhotograph: (
+    input: NewPhotoInput,
+    onStatus?: (status: string) => void
+  ) => Promise<MutationResult<Photograph>>;
   bulkAddPhotographs: (
     items: BulkUploadItemInput[],
-    onProgress?: (progress: BulkUploadProgress) => void
+    onProgress?: (progress: BulkUploadProgress) => void,
+    shouldAbort?: () => boolean
   ) => Promise<MutationResult<BulkUploadSummary>>;
   updatePhotograph: (
     photoId: string,
@@ -267,12 +276,10 @@ interface ArchiveContextValue {
   ) => Promise<MutationResult<CorrectionRequest>>;
   toggleRequestStatus: (requestId: string) => Promise<MutationResult>;
   deleteRequest: (requestId: string) => Promise<MutationResult>;
-  addAuthorizedViewer: (
-    input: NewAuthorizedViewerInput
-  ) => Promise<MutationResult<AuthorizedViewer>>;
-  toggleAuthorizedViewerActive: (viewerId: string) => Promise<MutationResult>;
-  deleteAuthorizedViewer: (viewerId: string) => Promise<MutationResult>;
-  updateCoverSettings: (input: CoverSettingsInput) => Promise<MutationResult>;
+  updateCoverSettings: (
+    input: CoverSettingsInput,
+    onStatus?: (status: string) => void
+  ) => Promise<MutationResult>;
   resetCoverSettings: () => Promise<MutationResult>;
 }
 
@@ -374,6 +381,37 @@ function clearArchiveSyncMeta(): void {
   }
 }
 
+function readCachedOpenCount(): number {
+  try {
+    const raw = window.localStorage.getItem(OPEN_COUNT_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeCachedOpenCount(count: number): void {
+  try {
+    window.localStorage.setItem(OPEN_COUNT_STORAGE_KEY, String(Math.max(0, Math.floor(count))));
+    window.localStorage.setItem(OPEN_COUNT_SYNC_AT_KEY, String(Date.now()));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function isOpenCountCacheFresh(): boolean {
+  try {
+    const raw = window.localStorage.getItem(OPEN_COUNT_SYNC_AT_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < OPEN_COUNT_SYNC_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
 function mapCategoryDoc(id: string, data: DocumentData): Category {
   return {
     id,
@@ -458,19 +496,6 @@ function mapRequestDoc(id: string, data: DocumentData): CorrectionRequest {
   };
 }
 
-function mapAuthorizedViewerDoc(id: string, data: DocumentData): AuthorizedViewer {
-  return {
-    id,
-    email: String(data.email ?? ''),
-    name: String(data.name ?? ''),
-    role: String(data.role ?? ''),
-    isActive: Boolean(data.isActive),
-    grantedBy: String(data.grantedBy ?? ''),
-    createdAtMs: toMillis(data.createdAt),
-    updatedAtMs: toMillis(data.updatedAt),
-  };
-}
-
 interface AdminLockRecord {
   salt: string;
   hash: string;
@@ -507,7 +532,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
-  const [viewerRecordActive, setViewerRecordActive] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [adminPassMode, setAdminPassMode] = useState<AdminPassMode>('loading');
@@ -517,12 +541,14 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
   const [isLoading, setIsLoading] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
+  const [archiveOpenCount, setArchiveOpenCount] = useState<number>(() =>
+    readCachedOpenCount()
+  );
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [photographs, setPhotographs] = useState<Photograph[]>([]);
   const [requests, setRequests] = useState<CorrectionRequest[]>([]);
-  const [authorizedViewers, setAuthorizedViewers] = useState<AuthorizedViewer[]>([]);
 
   const cachedInitialCover = useMemo(() => readCachedCoverSettings(), []);
   const [coverSettings, setCoverSettings] = useState<CoverPageSettings>(
@@ -534,16 +560,89 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     loaded: false,
     isAdmin: false,
   });
+  const archiveSyncedAtRef = useRef<number | null>(null);
   const archivePromiseRef = useRef<Promise<void> | null>(null);
   const adminLoadedRef = useRef(false);
   const adminPromiseRef = useRef<Promise<void> | null>(null);
 
+  // Track unique session archive opens cleanly without blocking on quota errors
   useEffect(() => {
-    void testConnection().then((res) => {
-      if (!res.ok && res.error) {
-        setDbError((prev) => prev ?? res.error ?? null);
+    let active = true;
+
+    const trackArchiveOpen = async () => {
+      let alreadyCountedSession = false;
+      try {
+        alreadyCountedSession =
+          window.sessionStorage.getItem(OPEN_COUNT_SESSION_KEY) === '1';
+      } catch {
+        alreadyCountedSession = false;
       }
-    });
+
+      if (!alreadyCountedSession) {
+        try {
+          window.sessionStorage.setItem(OPEN_COUNT_SESSION_KEY, '1');
+        } catch {
+          // Ignore sessionStorage restrictions
+        }
+
+        const localSeed = Math.max(1, readCachedOpenCount() + 1);
+        if (active) {
+          setArchiveOpenCount((prev) => Math.max(prev, localSeed));
+          writeCachedOpenCount(localSeed);
+        }
+
+        try {
+          const metricRef = doc(db, 'site_metrics', 'archive_opens');
+          const nextCount = await runTransaction(db, async (tx) => {
+            const snap = await tx.get(metricRef);
+            if (!snap.exists()) {
+              tx.set(metricRef, {
+                openCount: 1,
+                updatedAt: serverTimestamp(),
+              });
+              return 1;
+            }
+            const current = Math.max(0, Math.floor(Number(snap.data().openCount ?? 0)));
+            const incremented = current + 1;
+            tx.update(metricRef, {
+              openCount: incremented,
+              updatedAt: serverTimestamp(),
+            });
+            return incremented;
+          });
+          if (active && Number.isFinite(nextCount) && nextCount >= 1) {
+            setArchiveOpenCount(nextCount);
+            writeCachedOpenCount(nextCount);
+          }
+        } catch {
+          // Keep optimistic/cached local open count silently on quota or offline failures
+        }
+        return;
+      }
+
+      if (!isOpenCountCacheFresh()) {
+        try {
+          let snap;
+          try {
+            snap = await getDoc(doc(db, 'site_metrics', 'archive_opens'));
+          } catch {
+            snap = await getDocFromCache(doc(db, 'site_metrics', 'archive_opens'));
+          }
+          if (active && snap.exists()) {
+            const count = Math.max(1, Math.floor(Number(snap.data().openCount ?? 1)));
+            setArchiveOpenCount(count);
+            writeCachedOpenCount(count);
+          }
+        } catch {
+          // Keep cached count silently
+        }
+      }
+    };
+
+    void trackArchiveOpen();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const refreshAdminPortalStatus = useCallback(async () => {
@@ -564,7 +663,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       try {
         snap = await getDoc(doc(db, 'site_settings', 'admin_lock'));
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, path);
+        try {
+          snap = await getDocFromCache(doc(db, 'site_settings', 'admin_lock'));
+        } catch {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
       }
 
       if (!snap.exists()) {
@@ -605,14 +708,18 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!authReady) return;
     if (isAdmin && user) {
-      void refreshAdminPortalStatus();
+      if (readSessionUnlocked(user.uid)) {
+        setAdminPortalUnlocked(true);
+        setAdminPassMode('claimed');
+        setAdminLockError(null);
+      }
     } else {
       setAdminLockRecord(null);
       setAdminPortalUnlocked(false);
       setAdminLockError(null);
       setAdminPassMode('loading');
     }
-  }, [authReady, isAdmin, user, refreshAdminPortalStatus]);
+  }, [authReady, isAdmin, user]);
 
   const setupAdminPassword = useCallback(
     async (password: string): Promise<MutationResult> => {
@@ -698,7 +805,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           try {
             snap = await getDoc(doc(db, 'site_settings', 'admin_lock'));
           } catch (error) {
-            handleFirestoreError(error, OperationType.GET, path);
+            try {
+              snap = await getDocFromCache(doc(db, 'site_settings', 'admin_lock'));
+            } catch {
+              handleFirestoreError(error, OperationType.GET, path);
+            }
           }
 
           if (!snap.exists()) {
@@ -827,9 +938,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       writeSessionUnlocked(user.uid, false);
     }
     setAdminPortalUnlocked(false);
+    setAdminPassMode('loading');
     adminLoadedRef.current = false;
     setRequests([]);
-    setAuthorizedViewers([]);
+    void clearArchiveSnapshotCache('admin');
   }, [user]);
 
   useEffect(() => {
@@ -842,7 +954,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
       if (!mapped || !mapped.emailVerified) {
         setIsAdmin(false);
-        setViewerRecordActive(false);
         setAdminPortalUnlocked(false);
         setAdminLockRecord(null);
         setAuthReady(true);
@@ -856,12 +967,20 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       }
 
       const adminDocPath = `admins/${mapped.uid}`;
+      const isOnAdminRoute =
+        typeof window !== 'undefined' &&
+        (window.location.pathname.toLowerCase().startsWith('/admin') ||
+          window.location.hash.toLowerCase().startsWith('#/admin'));
       try {
         let adminSnap;
         try {
           adminSnap = await getDoc(doc(db, 'admins', mapped.uid));
         } catch (error) {
-          handleFirestoreError(error, OperationType.GET, adminDocPath);
+          try {
+            adminSnap = await getDocFromCache(doc(db, 'admins', mapped.uid));
+          } catch {
+            handleFirestoreError(error, OperationType.GET, adminDocPath);
+          }
         }
         if (!active) return;
         const hasAdmin = adminSnap.exists();
@@ -869,6 +988,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         if (!hasAdmin) {
           setAdminPortalUnlocked(false);
           setAdminLockRecord(null);
+          if (!isOnAdminRoute) {
+            // Clear any leftover non-admin viewer session since public viewers have no login
+            void signOut(auth).catch(() => {});
+          }
         }
       } catch {
         if (!active) return;
@@ -904,7 +1027,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         try {
           snap = await getDoc(doc(db, 'site_settings', 'cover'));
         } catch (error) {
-          handleFirestoreError(error, OperationType.GET, path);
+          try {
+            snap = await getDocFromCache(doc(db, 'site_settings', 'cover'));
+          } catch {
+            handleFirestoreError(error, OperationType.GET, path);
+          }
         }
 
         if (snap.exists()) {
@@ -948,49 +1075,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     void loadCoverSettings(false);
   }, [loadCoverSettings]);
 
-  useEffect(() => {
-    if (!authReady) return;
-    if (isAdmin) {
-      setViewerRecordActive(true);
-      return;
-    }
-    if (!user || !user.emailVerified || !user.email) {
-      setViewerRecordActive(false);
-      return;
-    }
-
-    let active = true;
-    const viewerEmail = user.email.trim().toLowerCase();
-    const path = 'authorized_viewers';
-
-    const checkViewer = async () => {
-      try {
-        let snap;
-        try {
-          const q = query(
-            collection(db, path),
-            where('email', '==', viewerEmail),
-            limit(1)
-          );
-          snap = await getDocs(q);
-        } catch (error) {
-          handleFirestoreError(error, OperationType.LIST, path);
-        }
-        if (!active) return;
-        setViewerRecordActive(snap.docs.some((d) => Boolean(d.data().isActive)));
-      } catch {
-        if (!active) return;
-        setViewerRecordActive(false);
-      }
-    };
-
-    void checkViewer();
-
-    return () => {
-      active = false;
-    };
-  }, [authReady, isAdmin, user]);
-
   const fetchAllCollectionDocs = useCallback(
     async (
       collectionPath: string,
@@ -1002,18 +1086,35 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
       while (true) {
         let snap: QuerySnapshot<DocumentData>;
+        const q: Query<DocumentData> = cursor
+          ? query(
+              collection(db, collectionPath),
+              ...constraints,
+              startAfter(cursor),
+              limit(PAGE_SIZE)
+            )
+          : query(collection(db, collectionPath), ...constraints, limit(PAGE_SIZE));
         try {
-          const q: Query<DocumentData> = cursor
-            ? query(
-                collection(db, collectionPath),
-                ...constraints,
-                startAfter(cursor),
-                limit(PAGE_SIZE)
-              )
-            : query(collection(db, collectionPath), ...constraints, limit(PAGE_SIZE));
           snap = await getDocs(q);
         } catch (error) {
-          handleFirestoreError(error, OperationType.LIST, collectionPath);
+          try {
+            const cachedPage = await getDocsFromCache(q);
+            if (!cachedPage.empty) {
+              snap = cachedPage;
+            } else if (cursor === null) {
+              const cachedAll = await getDocsFromCache(
+                query(collection(db, collectionPath), ...constraints)
+              );
+              if (!cachedAll.empty) {
+                return cachedAll.docs;
+              }
+              handleFirestoreError(error, OperationType.LIST, collectionPath);
+            } else {
+              handleFirestoreError(error, OperationType.LIST, collectionPath);
+            }
+          } catch {
+            handleFirestoreError(error, OperationType.LIST, collectionPath);
+          }
         }
 
         allDocs.push(...snap.docs);
@@ -1041,19 +1142,63 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       if (!force && archivePromiseRef.current) {
         return archivePromiseRef.current;
       }
+
+      const cacheKey = isAdmin ? 'admin' : 'public';
       if (force) {
         clearArchiveSyncMeta();
+        archiveSyncedAtRef.current = null;
       }
 
       const run = async () => {
-        setIsLoading(true);
         setDbError(null);
+        let hydratedStale = false;
+
+        if (!force) {
+          const freshCached = await readArchiveSnapshotCache(cacheKey, false);
+          if (freshCached) {
+            setCategories(freshCached.categories);
+            setAlbums(freshCached.albums);
+            setPhotographs(freshCached.photographs);
+            archiveSyncedAtRef.current = freshCached.cachedAt;
+            archiveLoadedRef.current = { loaded: true, isAdmin };
+            setIsLoading(false);
+            archivePromiseRef.current = null;
+            return;
+          }
+
+          // Hydrate any stale snapshot immediately so uploaded photos remain visible
+          // even before network fetch completes or if Firestore daily quota is exhausted.
+          const stalePrimary = await readArchiveSnapshotCache(cacheKey, true);
+          const staleFallback =
+            stalePrimary ??
+            (cacheKey === 'admin' ? await readArchiveSnapshotCache('public', true) : null);
+          if (
+            staleFallback &&
+            (staleFallback.photographs.length > 0 ||
+              staleFallback.albums.length > 0 ||
+              staleFallback.categories.length > 0)
+          ) {
+            hydratedStale = true;
+            setCategories((prev) =>
+              prev.length > 0 ? prev : staleFallback.categories
+            );
+            setAlbums((prev) => (prev.length > 0 ? prev : staleFallback.albums));
+            setPhotographs((prev) =>
+              prev.length > 0 ? prev : staleFallback.photographs
+            );
+          }
+        }
+
+        if (!hydratedStale) {
+          setIsLoading(true);
+        }
 
         try {
           const catDocs = await fetchAllCollectionDocs('categories', [
             orderBy('name', 'asc'),
           ]);
-          setCategories(catDocs.map((d) => mapCategoryDoc(d.id, d.data())));
+          const loadedCategories = catDocs.map((d) => mapCategoryDoc(d.id, d.data()));
+          setCategories(loadedCategories);
 
           const albumDocs = await fetchAllCollectionDocs(
             'albums',
@@ -1079,9 +1224,49 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
             .sort((a, b) => b.createdAtMs - a.createdAtMs);
           setPhotographs(loadedPhotos);
 
+          const syncedAt = Date.now();
+          archiveSyncedAtRef.current = syncedAt;
           archiveLoadedRef.current = { loaded: true, isAdmin };
+          void writeArchiveSnapshotCache(cacheKey, {
+            categories: loadedCategories,
+            albums: loadedAlbums,
+            photographs: loadedPhotos,
+            cachedAt: syncedAt,
+          });
+          if (isAdmin) {
+            const pubAlbums = loadedAlbums.filter((a) => !a.isPrivate);
+            const pubAlbumIds = new Set(pubAlbums.map((a) => a.id));
+            void writeArchiveSnapshotCache('public', {
+              categories: loadedCategories,
+              albums: pubAlbums,
+              photographs: loadedPhotos.filter(
+                (p) =>
+                  p.isApproved &&
+                  p.isPublished &&
+                  !p.albumIsPrivate &&
+                  pubAlbumIds.has(p.albumId)
+              ),
+              cachedAt: syncedAt,
+            });
+          }
         } catch (err) {
-          setDbError(formatUserFriendlyFirestoreError(err));
+          const staleCached =
+            (await readArchiveSnapshotCache(cacheKey, true)) ??
+            (cacheKey === 'admin'
+              ? await readArchiveSnapshotCache('public', true)
+              : null);
+          if (staleCached) {
+            setCategories((prev) =>
+              prev.length > 0 ? prev : staleCached.categories
+            );
+            setAlbums((prev) => (prev.length > 0 ? prev : staleCached.albums));
+            setPhotographs((prev) =>
+              prev.length > 0 ? prev : staleCached.photographs
+            );
+          }
+          setDbError(
+            formatUserFriendlyFirestoreError(err, isAdmin ? 'admin' : 'public')
+          );
         } finally {
           setIsLoading(false);
           archivePromiseRef.current = null;
@@ -1095,6 +1280,35 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     [authReady, isAdmin, fetchAllCollectionDocs]
   );
 
+  useEffect(() => {
+    if (!archiveLoadedRef.current.loaded || isLoading) return;
+    if (archiveLoadedRef.current.isAdmin !== isAdmin) return;
+    const cacheKey = isAdmin ? 'admin' : 'public';
+    const cachedAt = archiveSyncedAtRef.current ?? Date.now();
+    void writeArchiveSnapshotCache(cacheKey, {
+      categories,
+      albums,
+      photographs,
+      cachedAt,
+    });
+    if (isAdmin) {
+      const pubAlbums = albums.filter((a) => !a.isPrivate);
+      const pubAlbumIds = new Set(pubAlbums.map((a) => a.id));
+      void writeArchiveSnapshotCache('public', {
+        categories,
+        albums: pubAlbums,
+        photographs: photographs.filter(
+          (p) =>
+            p.isApproved &&
+            p.isPublished &&
+            !p.albumIsPrivate &&
+            pubAlbumIds.has(p.albumId)
+        ),
+        cachedAt,
+      });
+    }
+  }, [categories, albums, photographs, isAdmin, isLoading]);
+
   const ensureAdminDataLoaded = useCallback(
     async (force = false) => {
       if (!authReady || !isAdmin || !adminPortalUnlocked) return;
@@ -1107,14 +1321,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
             orderBy('createdAt', 'desc'),
           ]);
           setRequests(reqDocs.map((d) => mapRequestDoc(d.id, d.data())));
-
-          const viewerDocs = await fetchAllCollectionDocs('authorized_viewers', [
-            orderBy('createdAt', 'desc'),
-          ]);
-          setAuthorizedViewers(
-            viewerDocs.map((d) => mapAuthorizedViewerDoc(d.id, d.data()))
-          );
-
           adminLoadedRef.current = true;
         } catch (err) {
           setDbError(formatUserFriendlyFirestoreError(err));
@@ -1134,11 +1340,9 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     if (!authReady) return;
     if (archiveLoadedRef.current.loaded && archiveLoadedRef.current.isAdmin !== isAdmin) {
       archiveLoadedRef.current = { loaded: false, isAdmin: false };
-      void ensureArchiveLoaded(true);
+      void ensureArchiveLoaded(false);
     }
   }, [authReady, isAdmin, ensureArchiveLoaded]);
-
-  const isAuthorizedViewer = isAdmin || viewerRecordActive;
 
   const retryConnection = useCallback(() => {
     archiveLoadedRef.current = { loaded: false, isAdmin: false };
@@ -1181,10 +1385,11 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       writeSessionUnlocked(user.uid, false);
     }
     setAdminPortalUnlocked(false);
+    setAdminPassMode('loading');
     setAdminLockRecord(null);
     adminLoadedRef.current = false;
     setRequests([]);
-    setAuthorizedViewers([]);
+    void clearArchiveSnapshotCache('admin');
     await signOut(auth);
   }, [user]);
 
@@ -1598,7 +1803,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     /^\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url);
 
   const addPhotograph = async (
-    input: NewPhotoInput
+    input: NewPhotoInput,
+    onStatus?: (status: string) => void
   ): Promise<MutationResult<Photograph>> => {
     if (!user || !isAdmin || !adminPortalUnlocked) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
@@ -1653,27 +1859,32 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     const cameraSpecs = input.cameraSpecs.trim().slice(0, 140);
 
     try {
+      onStatus?.('Saving record to database...');
       try {
-        await setDoc(doc(db, 'photographs', id), {
-          accessionNo,
-          title,
-          caption,
-          albumId: album.id,
-          categoryId: category.id,
-          albumIsPrivate: album.isPrivate,
-          imageUrl,
-          mediaType,
-          aspectRatio: input.aspectRatio,
-          capturedDate,
-          photographer,
-          cameraSpecs,
-          isApproved: Boolean(input.isApproved),
-          isPublished: Boolean(input.isPublished),
-          downloadPermitted: Boolean(input.downloadPermitted),
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await withFirestoreWriteTimeout(
+          setDoc(doc(db, 'photographs', id), {
+            accessionNo,
+            title,
+            caption,
+            albumId: album.id,
+            categoryId: category.id,
+            albumIsPrivate: album.isPrivate,
+            imageUrl,
+            mediaType,
+            aspectRatio: input.aspectRatio,
+            capturedDate,
+            photographer,
+            cameraSpecs,
+            isApproved: Boolean(input.isApproved),
+            isPublished: Boolean(input.isPublished),
+            downloadPermitted: Boolean(input.downloadPermitted),
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          15000,
+          'Save photograph'
+        );
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `photographs/${id}`);
       }
@@ -1685,7 +1896,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
             id,
             input.videoFile.file,
             input.videoFile.mimeType,
-            user.uid
+            user.uid,
+            (done, totalChunks) => {
+              onStatus?.(`Uploading video chunk ${done} of ${totalChunks}...`);
+            }
           );
         } catch (chunkErr) {
           if (!isQuotaExceededError(chunkErr)) {
@@ -1727,7 +1941,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
 
   const bulkAddPhotographs = async (
     items: BulkUploadItemInput[],
-    onProgress?: (progress: BulkUploadProgress) => void
+    onProgress?: (progress: BulkUploadProgress) => void,
+    shouldAbort?: () => boolean
   ): Promise<MutationResult<BulkUploadSummary>> => {
     if (!user || !isAdmin || !adminPortalUnlocked) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
@@ -1744,12 +1959,28 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     const failed: { queueId: string; title: string; error: string }[] = [];
     const total = items.length;
 
+    interface PreparedBatchEntry {
+      item: BulkUploadItemInput;
+      id: string;
+      accessionNo: string;
+      displayTitle: string;
+      caption: string;
+      album: Album;
+      category: Category;
+      imageUrl: string;
+      mediaType: MediaType;
+      capturedDate: string;
+      photographer: string;
+      cameraSpecs: string;
+      needsChunkedVideo: boolean;
+    }
+
+    const validEntries: PreparedBatchEntry[] = [];
     for (let i = 0; i < total; i += 1) {
       const item = items[i];
       const album = albums.find((a) => a.id === item.albumId);
       const category = categories.find((c) => c.id === item.categoryId);
       const displayTitle = category?.name.trim().slice(0, 160) || `Frame ${i + 1}`;
-      onProgress?.({ completed: i, total, currentTitle: displayTitle });
 
       if (!album || !category) {
         failed.push({
@@ -1805,98 +2036,259 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       ).slice(0, 40);
       seq += 1;
 
-      const capturedDate = (item.capturedDate.trim() || album.eventDate).slice(0, 40);
-      const photographer = (item.photographer.trim() || 'KV Dahod Photography Club').slice(
-        0,
-        120
-      );
-      const cameraSpecs = item.cameraSpecs.trim().slice(0, 140);
+      validEntries.push({
+        item,
+        id,
+        accessionNo,
+        displayTitle,
+        caption,
+        album,
+        category,
+        imageUrl,
+        mediaType,
+        capturedDate: (item.capturedDate.trim() || album.eventDate).slice(0, 40),
+        photographer: (item.photographer.trim() || 'KV Dahod Photography Club').slice(
+          0,
+          120
+        ),
+        cameraSpecs: item.cameraSpecs.trim().slice(0, 140),
+        needsChunkedVideo: Boolean(item.videoFile && !item.videoFile.inlineDataUrl),
+      });
+    }
 
-      try {
+    const buildPhotographObject = (entry: PreparedBatchEntry, now: number): Photograph => ({
+      id: entry.id,
+      accessionNo: entry.accessionNo,
+      title: entry.displayTitle,
+      caption: entry.caption,
+      albumId: entry.album.id,
+      categoryId: entry.category.id,
+      albumIsPrivate: entry.album.isPrivate,
+      imageUrl: entry.imageUrl,
+      mediaType: entry.mediaType,
+      aspectRatio: entry.item.aspectRatio,
+      capturedDate: entry.capturedDate,
+      photographer: entry.photographer,
+      cameraSpecs: entry.cameraSpecs,
+      isApproved: Boolean(entry.item.isApproved),
+      isPublished: Boolean(entry.item.isPublished),
+      downloadPermitted: Boolean(entry.item.downloadPermitted),
+      createdBy: user.uid,
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    const buildFirestorePayload = (entry: PreparedBatchEntry) => ({
+      accessionNo: entry.accessionNo,
+      title: entry.displayTitle,
+      caption: entry.caption,
+      albumId: entry.album.id,
+      categoryId: entry.category.id,
+      albumIsPrivate: entry.album.isPrivate,
+      imageUrl: entry.imageUrl,
+      mediaType: entry.mediaType,
+      aspectRatio: entry.item.aspectRatio,
+      capturedDate: entry.capturedDate,
+      photographer: entry.photographer,
+      cameraSpecs: entry.cameraSpecs,
+      isApproved: Boolean(entry.item.isApproved),
+      isPublished: Boolean(entry.item.isPublished),
+      downloadPermitted: Boolean(entry.item.downloadPermitted),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const BATCH_LIMIT = 40;
+    let processedValid = 0;
+
+    const failRemaining = (fromIndex: number, reason: string) => {
+      for (let k = fromIndex; k < validEntries.length; k += 1) {
+        failed.push({
+          queueId: validEntries[k].item.queueId,
+          title: validEntries[k].displayTitle,
+          error: reason,
+        });
+      }
+    };
+
+    let idx = 0;
+    while (idx < validEntries.length) {
+      if (shouldAbort?.()) {
+        failRemaining(idx, 'Upload stopped by curator.');
+        break;
+      }
+
+      const current = validEntries[idx];
+
+      // Chunked video item: upload record + stream chunks with progress
+      if (current.needsChunkedVideo && current.item.videoFile) {
+        onProgress?.({
+          completed: processedValid,
+          total: validEntries.length,
+          currentTitle: `${current.displayTitle} (starting video...)`,
+        });
+
         try {
-          await setDoc(doc(db, 'photographs', id), {
-            accessionNo,
-            title: displayTitle,
-            caption,
-            albumId: album.id,
-            categoryId: category.id,
-            albumIsPrivate: album.isPrivate,
-            imageUrl,
-            mediaType,
-            aspectRatio: item.aspectRatio,
-            capturedDate,
-            photographer,
-            cameraSpecs,
-            isApproved: Boolean(item.isApproved),
-            isPublished: Boolean(item.isPublished),
-            downloadPermitted: Boolean(item.downloadPermitted),
-            createdBy: user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, `photographs/${id}`);
-        }
+          try {
+            await withFirestoreWriteTimeout(
+              setDoc(doc(db, 'photographs', current.id), buildFirestorePayload(current)),
+              15000,
+              `Save video record (${current.accessionNo})`
+            );
+          } catch (error) {
+            handleFirestoreError(error, OperationType.CREATE, `photographs/${current.id}`);
+          }
 
-        if (item.videoFile && !item.videoFile.inlineDataUrl) {
           try {
             await uploadVideoChunksToFirestore(
               'photographs',
-              id,
-              item.videoFile.file,
-              item.videoFile.mimeType,
-              user.uid
+              current.id,
+              current.item.videoFile.file,
+              current.item.videoFile.mimeType,
+              user.uid,
+              (doneChunks, totalChunks) => {
+                onProgress?.({
+                  completed: processedValid,
+                  total: validEntries.length,
+                  currentTitle: `${current.displayTitle} (chunk ${doneChunks}/${totalChunks})`,
+                });
+              },
+              shouldAbort
             );
           } catch (chunkErr) {
             if (!isQuotaExceededError(chunkErr)) {
-              await deleteMediaChunksFromFirestore('photographs', id).catch(() => {});
-              await deleteDoc(doc(db, 'photographs', id)).catch(() => {});
+              await deleteMediaChunksFromFirestore('photographs', current.id).catch(() => {});
+              await deleteDoc(doc(db, 'photographs', current.id)).catch(() => {});
             }
             throw chunkErr;
           }
+
+          createdPhotos.push(buildPhotographObject(current, Date.now()));
+          succeededQueueIds.push(current.item.queueId);
+          processedValid += 1;
+          idx += 1;
+        } catch (error) {
+          const msg = formatUserFriendlyFirestoreError(error);
+          failed.push({
+            queueId: current.item.queueId,
+            title: current.displayTitle,
+            error: msg,
+          });
+          processedValid += 1;
+          idx += 1;
+          if (
+            isQuotaExceededError(error) ||
+            msg.toLowerCase().includes('timed out') ||
+            shouldAbort?.()
+          ) {
+            failRemaining(idx, msg);
+            break;
+          }
+        }
+        continue;
+      }
+
+      // Non-chunked items (compressed images, inline clips, HTTPS URLs): commit in fast batches of up to 40
+      const batchSlice: PreparedBatchEntry[] = [];
+      let approxBytes = 0;
+      while (
+        idx + batchSlice.length < validEntries.length &&
+        batchSlice.length < BATCH_LIMIT &&
+        !validEntries[idx + batchSlice.length].needsChunkedVideo
+      ) {
+        const candidate = validEntries[idx + batchSlice.length];
+        const nextBytes = approxBytes + candidate.imageUrl.length + 1024;
+        if (batchSlice.length > 0 && nextBytes > 1_600_000) {
+          break;
+        }
+        batchSlice.push(candidate);
+        approxBytes = nextBytes;
+      }
+
+      onProgress?.({
+        completed: processedValid,
+        total: validEntries.length,
+        currentTitle:
+          batchSlice.length > 1
+            ? `Saving batch of ${batchSlice.length} items...`
+            : batchSlice[0].displayTitle,
+      });
+
+      try {
+        try {
+          const batch = writeBatch(db);
+          for (const entry of batchSlice) {
+            batch.set(doc(db, 'photographs', entry.id), buildFirestorePayload(entry));
+          }
+          await withFirestoreWriteTimeout(
+            batch.commit(),
+            30000,
+            `Batch upload (${batchSlice.length} items)`
+          );
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, 'photographs');
         }
 
         const now = Date.now();
-        createdPhotos.push({
-          id,
-          accessionNo,
-          title: displayTitle,
-          caption,
-          albumId: album.id,
-          categoryId: category.id,
-          albumIsPrivate: album.isPrivate,
-          imageUrl,
-          mediaType,
-          aspectRatio: item.aspectRatio,
-          capturedDate,
-          photographer,
-          cameraSpecs,
-          isApproved: Boolean(item.isApproved),
-          isPublished: Boolean(item.isPublished),
-          downloadPermitted: Boolean(item.downloadPermitted),
-          createdBy: user.uid,
-          createdAtMs: now,
-          updatedAtMs: now,
-        });
-        succeededQueueIds.push(item.queueId);
+        for (const entry of batchSlice) {
+          createdPhotos.push(buildPhotographObject(entry, now));
+          succeededQueueIds.push(entry.item.queueId);
+        }
+        processedValid += batchSlice.length;
+        idx += batchSlice.length;
       } catch (error) {
         const formattedErr = formatUserFriendlyFirestoreError(error);
-        failed.push({
-          queueId: item.queueId,
-          title: displayTitle,
-          error: formattedErr,
-        });
-        if (isQuotaExceededError(error)) {
-          for (let j = i + 1; j < total; j += 1) {
-            const rem = items[j];
-            const remCat = categories.find((c) => c.id === rem.categoryId);
-            failed.push({
-              queueId: rem.queueId,
-              title: remCat?.name.trim().slice(0, 160) || `Frame ${j + 1}`,
-              error: formattedErr,
-            });
-          }
+        const isHardStop =
+          isQuotaExceededError(error) ||
+          formattedErr.toLowerCase().includes('timed out') ||
+          Boolean(shouldAbort?.());
+
+        if (isHardStop) {
+          failRemaining(idx, formattedErr);
           break;
+        }
+
+        // Fall back to individual writes only if a specific item in a non-quota batch failed
+        for (const entry of batchSlice) {
+          if (shouldAbort?.()) {
+            failed.push({
+              queueId: entry.item.queueId,
+              title: entry.displayTitle,
+              error: 'Upload stopped by curator.',
+            });
+            continue;
+          }
+          try {
+            try {
+              await withFirestoreWriteTimeout(
+                setDoc(doc(db, 'photographs', entry.id), buildFirestorePayload(entry)),
+                15000,
+                `Save ${entry.accessionNo}`
+              );
+            } catch (singleErr) {
+              handleFirestoreError(singleErr, OperationType.CREATE, `photographs/${entry.id}`);
+            }
+            createdPhotos.push(buildPhotographObject(entry, Date.now()));
+            succeededQueueIds.push(entry.item.queueId);
+          } catch (singleErr) {
+            const singleMsg = formatUserFriendlyFirestoreError(singleErr);
+            failed.push({
+              queueId: entry.item.queueId,
+              title: entry.displayTitle,
+              error: singleMsg,
+            });
+            if (isQuotaExceededError(singleErr) || singleMsg.toLowerCase().includes('timed out')) {
+              const remIdx = idx + batchSlice.indexOf(entry) + 1;
+              failRemaining(remIdx, singleMsg);
+              idx = validEntries.length;
+              break;
+            }
+          }
+        }
+        if (idx < validEntries.length) {
+          processedValid += batchSlice.length;
+          idx += batchSlice.length;
         }
       }
     }
@@ -1904,7 +2296,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     if (createdPhotos.length > 0) {
       setPhotographs((prev) => [...createdPhotos.reverse(), ...prev]);
     }
-    onProgress?.({ completed: total, total, currentTitle: '' });
+    onProgress?.({ completed: validEntries.length, total: validEntries.length, currentTitle: '' });
     return { ok: true, data: { succeededQueueIds, failed } };
   };
 
@@ -2236,7 +2628,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           for (const photo of chunk) {
             batch.update(doc(db, 'photographs', photo.id), firestorePatch);
           }
-          await batch.commit();
+          await withFirestoreWriteTimeout(batch.commit(), 20000, 'Bulk update');
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, 'photographs');
         }
@@ -2292,7 +2684,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           for (const photo of chunk) {
             batch.delete(doc(db, 'photographs', photo.id));
           }
-          await batch.commit();
+          await withFirestoreWriteTimeout(batch.commit(), 20000, 'Bulk delete');
         } catch (error) {
           handleFirestoreError(error, OperationType.DELETE, 'photographs');
         }
@@ -2392,7 +2784,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       }
       return { ok: true, data: created };
     } catch (error) {
-      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
+      return {
+        ok: false,
+        error: formatUserFriendlyFirestoreError(error, 'public'),
+      };
     }
   };
 
@@ -2443,109 +2838,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const addAuthorizedViewer = async (
-    input: NewAuthorizedViewerInput
-  ): Promise<MutationResult<AuthorizedViewer>> => {
-    if (!user || !isAdmin || !adminPortalUnlocked) {
-      return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
-    }
-    const email = input.email.trim().toLowerCase().slice(0, 160);
-    const name = input.name.trim().slice(0, 120);
-    const role = input.role.trim().slice(0, 80) || 'Student';
-
-    if (!email || !/^.+@.+\..+$/.test(email)) {
-      return { ok: false, error: 'Provide a valid viewer Google email address.' };
-    }
-    if (!name) {
-      return { ok: false, error: 'Viewer name is required.' };
-    }
-    if (authorizedViewers.some((v) => v.email.toLowerCase() === email)) {
-      return { ok: false, error: 'This email is already registered as an authorized viewer.' };
-    }
-
-    const id = generateId('vwr');
-    try {
-      try {
-        await setDoc(doc(db, 'authorized_viewers', id), {
-          email,
-          name,
-          role,
-          isActive: true,
-          grantedBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `authorized_viewers/${id}`);
-      }
-
-      const now = Date.now();
-      const created: AuthorizedViewer = {
-        id,
-        email,
-        name,
-        role,
-        isActive: true,
-        grantedBy: user.uid,
-        createdAtMs: now,
-        updatedAtMs: now,
-      };
-      setAuthorizedViewers((prev) => [created, ...prev]);
-      return { ok: true, data: created };
-    } catch (error) {
-      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
-    }
-  };
-
-  const toggleAuthorizedViewerActive = async (
-    viewerId: string
-  ): Promise<MutationResult> => {
-    if (!user || !isAdmin || !adminPortalUnlocked) {
-      return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
-    }
-    const existing = authorizedViewers.find((v) => v.id === viewerId);
-    if (!existing) return { ok: false, error: 'Authorized viewer record not found.' };
-
-    const nextActive = !existing.isActive;
-    try {
-      try {
-        await updateDoc(doc(db, 'authorized_viewers', viewerId), {
-          isActive: nextActive,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `authorized_viewers/${viewerId}`);
-      }
-
-      const now = Date.now();
-      setAuthorizedViewers((prev) =>
-        prev.map((v) =>
-          v.id === viewerId ? { ...v, isActive: nextActive, updatedAtMs: now } : v
-        )
-      );
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
-    }
-  };
-
-  const deleteAuthorizedViewer = async (viewerId: string): Promise<MutationResult> => {
-    if (!user || !isAdmin || !adminPortalUnlocked) {
-      return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
-    }
-    try {
-      try {
-        await deleteDoc(doc(db, 'authorized_viewers', viewerId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `authorized_viewers/${viewerId}`);
-      }
-      setAuthorizedViewers((prev) => prev.filter((v) => v.id !== viewerId));
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: formatUserFriendlyFirestoreError(error) };
-    }
-  };
-
   const isValidCoverMediaUrl = (url: string): boolean =>
     url.startsWith('https://') ||
     url.startsWith('data:image/jpeg;base64,') ||
@@ -2559,7 +2851,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
     /^\/videos\/[a-zA-Z0-9_-]+\.(mp4|webm|mov|m4v)$/.test(url);
 
   const updateCoverSettings = async (
-    input: CoverSettingsInput
+    input: CoverSettingsInput,
+    onStatus?: (status: string) => void
   ): Promise<MutationResult> => {
     if (!user || !isAdmin || !adminPortalUnlocked) {
       return { ok: false, error: 'Unlocked admin portal and curator sign-in required.' };
@@ -2642,16 +2935,22 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         }
         invalidateResolvedMediaUrl(mediaUrl);
         if (hadChunkedCover) {
+          onStatus?.('Clearing previous cover video...');
           await deleteMediaChunksFromFirestore('site_settings', 'cover');
         }
       }
 
+      onStatus?.('Saving cover settings...');
       try {
-        await setDoc(doc(db, 'site_settings', 'cover'), {
-          ...coverData,
-          updatedBy: user.uid,
-          updatedAt: serverTimestamp(),
-        });
+        await withFirestoreWriteTimeout(
+          setDoc(doc(db, 'site_settings', 'cover'), {
+            ...coverData,
+            updatedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          }),
+          15000,
+          'Save cover page'
+        );
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, path);
       }
@@ -2662,7 +2961,10 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           'cover',
           input.videoFile.file,
           input.videoFile.mimeType,
-          user.uid
+          user.uid,
+          (doneChunks, totalChunks) => {
+            onStatus?.(`Uploading cover video chunk ${doneChunks} of ${totalChunks}...`);
+          }
         );
       }
 
@@ -2709,7 +3011,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         authReady,
         user,
         isAdmin,
-        isAuthorizedViewer,
         authError,
         adminPassMode,
         adminLockError,
@@ -2721,12 +3022,12 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         lockAdminPortal,
         isLoading,
         dbError,
+        archiveOpenCount,
         categories,
         albums: visibleAlbums,
         allPhotographs: photographs,
         publicPhotographs,
         requests,
-        authorizedViewers,
         coverSettings,
         coverLoaded,
         ensureArchiveLoaded,
@@ -2756,9 +3057,6 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         submitRequest,
         toggleRequestStatus,
         deleteRequest,
-        addAuthorizedViewer,
-        toggleAuthorizedViewerActive,
-        deleteAuthorizedViewer,
         updateCoverSettings,
         resetCoverSettings,
       }}

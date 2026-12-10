@@ -570,6 +570,23 @@
         }
       },
       "required": ["index", "totalChunks", "mimeType", "data", "createdBy", "createdAt"]
+    },
+    "ArchiveOpensMetric": {
+      "title": "ArchiveOpensMetric",
+      "description": "Anonymous aggregate counter tracking total archive opens across visitor sessions.",
+      "type": "object",
+      "properties": {
+        "openCount": {
+          "type": "number",
+          "description": "Strictly monotonic integer total count of archive opens (>= 1)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest recorded open."
+        }
+      },
+      "required": ["openCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -599,7 +616,7 @@
     },
     "/authorized_viewers/{viewerId}": {
       "schema": { "$ref": "#/entities/AuthorizedViewer" },
-      "description": "Registry of viewers authorized by administrators to share and download permitted archive media; PII-isolated so verified users may only read their own record."
+      "description": "Legacy authorized viewer registry (retained for admin-only reference/cleanup; public access no longer requires viewer sign-in)."
     },
     "/site_settings/{settingId}": {
       "schema": { "$ref": "#/entities/CoverPageSettings" },
@@ -608,6 +625,10 @@
     "/site_settings/{settingId}/media_chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/MediaChunk" },
       "description": "Video file binary chunks for uploaded homepage cover videos (under 'cover'); publicly readable and admin-writable."
+    },
+    "/site_metrics/{metricId}": {
+      "schema": { "$ref": "#/entities/ArchiveOpensMetric" },
+      "description": "Aggregate archive open counter (ID 'archive_opens'); publicly readable via get and strictly monotonic +1 increment-only without PII."
     }
   }
 }

@@ -4,6 +4,7 @@ import {
   DocumentData,
   DocumentSnapshot,
   getDocs,
+  getDocsFromCache,
   limit,
   orderBy,
   Query,
@@ -15,7 +16,17 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+  withFirestoreWriteTimeout,
+} from '../firebase';
+import {
+  deleteCachedVideoBlob,
+  readCachedVideoBlob,
+  writeCachedVideoBlob,
+} from './archiveCache';
 
 export const INLINE_VIDEO_MAX_BYTES = 320 * 1024; // 320 KB fits directly inside a single Firestore doc
 export const VIDEO_CHUNK_BINARY_SIZE = 360 * 1024; // ~480 KB base64 (< 500 KB rule limit)
@@ -217,25 +228,31 @@ export async function uploadVideoChunksToFirestore(
   file: File,
   mimeType: SupportedVideoMime,
   uid: string,
-  onProgress?: (completed: number, total: number) => void
+  onProgress?: (completed: number, total: number) => void,
+  shouldAbort?: () => boolean
 ): Promise<void> {
-  const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  const totalChunks = Math.max(1, Math.ceil(bytes.length / VIDEO_CHUNK_BINARY_SIZE));
+  const totalBytes = file.size;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / VIDEO_CHUNK_BINARY_SIZE));
 
   if (totalChunks > MAX_VIDEO_CHUNKS) {
     throw new Error('Video exceeds maximum supported chunk count.');
   }
 
-  const BATCH_SIZE = 5;
+  onProgress?.(0, totalChunks);
+  const BATCH_SIZE = 3;
+
   for (let start = 0; start < totalChunks; start += BATCH_SIZE) {
+    if (shouldAbort?.()) {
+      throw new Error('Upload cancelled by curator.');
+    }
+
     const end = Math.min(totalChunks, start + BATCH_SIZE);
     const batch = writeBatch(db);
     for (let index = start; index < end; index += 1) {
-      const slice = bytes.subarray(
-        index * VIDEO_CHUNK_BINARY_SIZE,
-        Math.min(bytes.length, (index + 1) * VIDEO_CHUNK_BINARY_SIZE)
-      );
+      const startByte = index * VIDEO_CHUNK_BINARY_SIZE;
+      const endByte = Math.min(totalBytes, (index + 1) * VIDEO_CHUNK_BINARY_SIZE);
+      const sliceBuf = await file.slice(startByte, endByte).arrayBuffer();
+      const slice = new Uint8Array(sliceBuf);
       const chunkId = `chunk_${String(index).padStart(4, '0')}`;
       const chunkRef = doc(db, collectionPath, docId, 'media_chunks', chunkId);
       batch.set(chunkRef, {
@@ -248,7 +265,11 @@ export async function uploadVideoChunksToFirestore(
       });
     }
     try {
-      await batch.commit();
+      await withFirestoreWriteTimeout(
+        batch.commit(),
+        25000,
+        `Video chunk upload (${end}/${totalChunks})`
+      );
     } catch (error) {
       handleFirestoreError(
         error,
@@ -283,7 +304,7 @@ export async function deleteMediaChunksFromFirestore(
       batch.delete(chunkDoc.ref);
     }
     try {
-      await batch.commit();
+      await withFirestoreWriteTimeout(batch.commit(), 15000, 'Delete video chunks');
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, chunksPath);
     }
@@ -294,6 +315,12 @@ export async function deleteMediaChunksFromFirestore(
   }
 }
 
+export function peekResolvedMediaUrl(url: string): string | undefined {
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  return resolvedBlobUrlCache.get(trimmed);
+}
+
 export function invalidateResolvedMediaUrl(url: string): void {
   const trimmed = url.trim();
   const cached = resolvedBlobUrlCache.get(trimmed);
@@ -302,6 +329,9 @@ export function invalidateResolvedMediaUrl(url: string): void {
     resolvedBlobUrlCache.delete(trimmed);
   }
   inFlightResolutionCache.delete(trimmed);
+  if (trimmed) {
+    void deleteCachedVideoBlob(trimmed);
+  }
 }
 
 export async function resolveMediaUrl(url: string): Promise<string> {
@@ -326,6 +356,13 @@ export async function resolveMediaUrl(url: string): Promise<string> {
   }
 
   const promise = (async () => {
+    const persistedBlob = await readCachedVideoBlob(trimmed);
+    if (persistedBlob) {
+      const objectUrl = URL.createObjectURL(persistedBlob);
+      resolvedBlobUrlCache.set(trimmed, objectUrl);
+      return objectUrl;
+    }
+
     const chunksPath = `${parsed.collectionPath}/${parsed.docId}/media_chunks`;
     const PAGE_SIZE = 200;
     const chunkDocs: QueryDocumentSnapshot<DocumentData>[] = [];
@@ -333,22 +370,31 @@ export async function resolveMediaUrl(url: string): Promise<string> {
 
     while (true) {
       let snap: QuerySnapshot<DocumentData>;
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, parsed.collectionPath, parsed.docId, 'media_chunks'),
+            orderBy('index', 'asc'),
+            startAfter(cursor),
+            limit(PAGE_SIZE)
+          )
+        : query(
+            collection(db, parsed.collectionPath, parsed.docId, 'media_chunks'),
+            orderBy('index', 'asc'),
+            limit(PAGE_SIZE)
+          );
       try {
-        const q: Query<DocumentData> = cursor
-          ? query(
-              collection(db, parsed.collectionPath, parsed.docId, 'media_chunks'),
-              orderBy('index', 'asc'),
-              startAfter(cursor),
-              limit(PAGE_SIZE)
-            )
-          : query(
-              collection(db, parsed.collectionPath, parsed.docId, 'media_chunks'),
-              orderBy('index', 'asc'),
-              limit(PAGE_SIZE)
-            );
         snap = await getDocs(q);
       } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, chunksPath);
+        try {
+          const cachedSnap = await getDocsFromCache(q);
+          if (!cachedSnap.empty) {
+            snap = cachedSnap;
+          } else {
+            handleFirestoreError(error, OperationType.LIST, chunksPath);
+          }
+        } catch {
+          handleFirestoreError(error, OperationType.LIST, chunksPath);
+        }
       }
 
       chunkDocs.push(...snap.docs);
@@ -370,6 +416,7 @@ export async function resolveMediaUrl(url: string): Promise<string> {
       base64ToUint8Array(String(d.data().data ?? '')) as BlobPart
     );
     const blob = new Blob(byteArrays, { type: mimeType });
+    void writeCachedVideoBlob(trimmed, blob);
     const objectUrl = URL.createObjectURL(blob);
     resolvedBlobUrlCache.set(trimmed, objectUrl);
     return objectUrl;

@@ -1,3 +1,4 @@
+import { useArchive } from '../context/ArchiveContext';
 import { PageRoute } from '../types/archive';
 
 interface FooterProps {
@@ -5,6 +6,8 @@ interface FooterProps {
 }
 
 export function Footer({ onNavigate }: FooterProps) {
+  const { archiveOpenCount } = useArchive();
+
   return (
     <footer className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
       <div className="mx-auto max-w-[1440px] px-6 py-14 lg:px-12">
@@ -79,7 +82,9 @@ export function Footer({ onNavigate }: FooterProps) {
 
         <div className="mt-14 flex flex-col gap-3 border-t border-[var(--border-hairline)] pt-6 font-mono text-[10px] tracking-[0.12em] text-[var(--text-secondary)] uppercase sm:flex-row sm:items-center sm:justify-between">
           <p>© 2026 KV DAHOD — BEYOND THE POSTS</p>
-          <p>KENDRIYA VIDYALAYA DAHOD · ARCHIVAL EDITION</p>
+          <p className="tabular-nums">
+            {archiveOpenCount.toLocaleString()} ARCHIVE OPENS · KENDRIYA VIDYALAYA DAHOD
+          </p>
         </div>
       </div>
     </footer>
