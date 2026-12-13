@@ -6,8 +6,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -17,9 +16,7 @@ try {
   firestoreDb = initializeFirestore(
     app,
     {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: memoryLocalCache(),
     },
     firebaseConfig.firestoreDatabaseId
   );
@@ -111,11 +108,142 @@ export function buildFirestoreErrorInfo(
   };
 }
 
+const WRITE_QUOTA_BACKOFF_STORAGE_KEY = 'kvd_firestore_write_quota_pt_day_v1';
+
+function getCurrentPacificDateKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+export function markWriteQuotaExceeded(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(
+      WRITE_QUOTA_BACKOFF_STORAGE_KEY,
+      getCurrentPacificDateKey()
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isWriteQuotaBackedOffToday(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.localStorage.getItem(WRITE_QUOTA_BACKOFF_STORAGE_KEY) ===
+      getCurrentPacificDateKey()
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function clearWriteQuotaBackoff(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.removeItem(WRITE_QUOTA_BACKOFF_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function commitArchiveOpenIncrement(
+  docExists: boolean
+): Promise<{ ok: true; openCount?: number } | { ok: false; quotaExceeded: boolean }> {
+  const docName = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/site_metrics/archive_opens`;
+  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+
+  const writes = docExists
+    ? [
+        {
+          transform: {
+            document: docName,
+            fieldTransforms: [
+              { fieldPath: 'openCount', increment: { integerValue: '1' } },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+          currentDocument: { exists: true },
+        },
+      ]
+    : [
+        {
+          update: {
+            name: docName,
+            fields: {
+              openCount: { integerValue: '1' },
+            },
+          },
+          updateTransforms: [
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        },
+      ];
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes }),
+    });
+
+    if (response.status === 429) {
+      markWriteQuotaExceeded();
+      return { ok: false, quotaExceeded: true };
+    }
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      if (
+        text.toLowerCase().includes('resource_exhausted') ||
+        text.toLowerCase().includes('quota')
+      ) {
+        markWriteQuotaExceeded();
+        return { ok: false, quotaExceeded: true };
+      }
+      return { ok: false, quotaExceeded: false };
+    }
+
+    const body = (await response.json().catch(() => null)) as {
+      writeResults?: { transformResults?: { integerValue?: string }[] }[];
+    } | null;
+    const rawCount = body?.writeResults?.[0]?.transformResults?.[0]?.integerValue;
+    const parsedCount = rawCount ? Math.floor(Number(rawCount)) : docExists ? undefined : 1;
+    return {
+      ok: true,
+      openCount:
+        typeof parsedCount === 'number' && Number.isFinite(parsedCount) && parsedCount >= 1
+          ? parsedCount
+          : undefined,
+    };
+  } catch {
+    return { ok: false, quotaExceeded: false };
+  }
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const isWriteOp =
+    operationType === OperationType.CREATE ||
+    operationType === OperationType.UPDATE ||
+    operationType === OperationType.DELETE ||
+    operationType === OperationType.WRITE;
+  if (isWriteOp && (isQuotaExceededError(error) || isWriteTimeoutError(error))) {
+    markWriteQuotaExceeded();
+  }
   if (isQuotaExceededError(error) || isWriteTimeoutError(error)) {
     throw new Error(formatUserFriendlyFirestoreError(error));
   }

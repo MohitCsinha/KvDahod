@@ -16,7 +16,6 @@ import {
   QueryConstraint,
   QueryDocumentSnapshot,
   QuerySnapshot,
-  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
@@ -37,12 +36,15 @@ import React, {
 import {
   auth,
   AuthUser,
+  clearWriteQuotaBackoff,
+  commitArchiveOpenIncrement,
   db,
   formatUserFriendlyFirestoreError,
   googleProvider,
   handleFirestoreError,
   isAuthorizedAdminEmail,
   isQuotaExceededError,
+  isWriteQuotaBackedOffToday,
   isWriteTimeoutError,
   mapFirebaseUser,
   OperationType,
@@ -566,7 +568,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
   const adminLoadedRef = useRef(false);
   const adminPromiseRef = useRef<Promise<void> | null>(null);
 
-  // Track unique session archive opens cleanly without blocking on quota errors
+  // Track unique session archive opens cleanly without triggering write-quota retry storms
   useEffect(() => {
     let active = true;
 
@@ -578,6 +580,8 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
       } catch {
         alreadyCountedSession = false;
       }
+
+      const metricRef = doc(db, 'site_metrics', 'archive_opens');
 
       if (!alreadyCountedSession) {
         try {
@@ -592,31 +596,39 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
           writeCachedOpenCount(localSeed);
         }
 
+        // Read current server count first (reads use a separate quota from writes)
+        let serverCount: number | null = null;
+        let docExists = false;
         try {
-          const metricRef = doc(db, 'site_metrics', 'archive_opens');
-          const nextCount = await runTransaction(db, async (tx) => {
-            const snap = await tx.get(metricRef);
-            if (!snap.exists()) {
-              tx.set(metricRef, {
-                openCount: 1,
-                updatedAt: serverTimestamp(),
-              });
-              return 1;
+          const snap = await getDoc(metricRef);
+          if (snap.exists()) {
+            docExists = true;
+            const val = Math.floor(Number(snap.data().openCount ?? 0));
+            if (Number.isFinite(val) && val >= 0) {
+              serverCount = val;
             }
-            const current = Math.max(0, Math.floor(Number(snap.data().openCount ?? 0)));
-            const incremented = current + 1;
-            tx.update(metricRef, {
-              openCount: incremented,
-              updatedAt: serverTimestamp(),
-            });
-            return incremented;
-          });
-          if (active && Number.isFinite(nextCount) && nextCount >= 1) {
-            setArchiveOpenCount(nextCount);
-            writeCachedOpenCount(nextCount);
           }
         } catch {
-          // Keep optimistic/cached local open count silently on quota or offline failures
+          // Keep optimistic/cached count silently on read quota or offline failures
+        }
+
+        if (active && serverCount !== null) {
+          const displayCount = isWriteQuotaBackedOffToday()
+            ? Math.max(serverCount, localSeed)
+            : serverCount + 1;
+          setArchiveOpenCount(displayCount);
+          writeCachedOpenCount(displayCount);
+        }
+
+        // Skip write if daily write quota was already exhausted today (resets midnight Pacific)
+        if (isWriteQuotaBackedOffToday()) {
+          return;
+        }
+
+        const commitRes = await commitArchiveOpenIncrement(docExists);
+        if (active && commitRes.ok && typeof commitRes.openCount === 'number') {
+          setArchiveOpenCount(commitRes.openCount);
+          writeCachedOpenCount(commitRes.openCount);
         }
         return;
       }
@@ -625,9 +637,9 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
         try {
           let snap;
           try {
-            snap = await getDoc(doc(db, 'site_metrics', 'archive_opens'));
+            snap = await getDoc(metricRef);
           } catch {
-            snap = await getDocFromCache(doc(db, 'site_metrics', 'archive_opens'));
+            snap = await getDocFromCache(metricRef);
           }
           if (active && snap.exists()) {
             const count = Math.max(1, Math.floor(Number(snap.data().openCount ?? 1)));
@@ -1346,6 +1358,7 @@ export function ArchiveProvider({ children }: { children: React.ReactNode }) {
   }, [authReady, isAdmin, ensureArchiveLoaded]);
 
   const retryConnection = useCallback(() => {
+    clearWriteQuotaBackoff();
     archiveLoadedRef.current = { loaded: false, isAdmin: false };
     adminLoadedRef.current = false;
     setDbError(null);
